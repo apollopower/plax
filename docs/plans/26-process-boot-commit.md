@@ -31,7 +31,9 @@ pkg/status/
   status_test.go     # health drift after a worktree reset
 pkg/worktree/
   worktree.go        # unchanged; verify/status call its existing WorktreeHead
-cmd/plax/guide.md    # drift model and verify battery
+cmd/plax/
+  main.go            # suspended verify note includes process-commit
+  guide.md           # drift model and verify battery
 docs/manual.md       # drift model and verify battery
 docs/plans/index.md  # phase 26 inventory entry
 ```
@@ -127,11 +129,13 @@ check passes.
 2. After the suspended instance passes port/container/env checks: resolve
    the worktree HEAD once, with the warn-and-continue rule.
 3. Restart containers and spawn processes.
-4. Rebuild processCommits from the current HEAD and replace the stored map,
-   alongside PIDs/PIDStarts, before saving the running record.
+4. Set processCommits := nil before the process block, then repopulate it
+   for every started process. Replacing the stored map unconditionally
+   drops entries for processes that no longer exist; a blueprint edit that
+   removes all native processes clears the field instead of leaving stale
+   drift.
    ⚠ Use the same skip-empty rule: a failed HEAD lookup leaves the map
-     empty rather than storing `""`. Replacing the map always drops entries
-     for processes that no longer exist.
+     empty rather than storing `""`.
 ```
 
 ⚠ The empty-path guard must run before any workload starts. `resume.go`
@@ -201,6 +205,11 @@ instance whose HEAD hasn't moved reports no drift"):
   commit." Document the commit-then-verify consequence in the guide and
   manual, and test a forward commit.
 
+If that noise is unacceptable in practice, a follow-up can make
+`process-commit` advisory (status drift, verify warning, health unchanged).
+This plan keeps it a health failure because #96 asks verify to exit non-zero
+and a descendant-only rule would miss a reset to a newer PR head.
+
 ### Health after remediation
 
 Suspend + resume writes the current HEAD into every process entry and
@@ -224,7 +233,9 @@ No new flags or commands.
 - `plax ls`: the affected instance shows `unhealthy`.
 - `plax verify <name>`: a failed `process-commit` check makes verification
   fail and exits 1, like any other check. `--json` exposes
-  `"check": "process-commit"`.
+  `"check": "process-commit"`. The suspended-instance note in
+  `cmd/plax/main.go` must include `process-commit` in its skipped-runtime
+  list.
 - `plax up`/`plax resume`: unchanged output; the record gains the optional
   field.
 - `plax down`, `plax exec`, and `plax attach`: unchanged.
@@ -284,13 +295,16 @@ No new flags or commands.
   equals the worktree HEAD captured before spawn.
 - `TestInstance_Resume_ReplacesProcessCommits` — reset the worktree, resume,
   and confirm every entry is the new HEAD.
+- `TestInstance_Resume_NoProcessesClearsProcessCommits` — remove every native
+  process from the blueprint, resume, and confirm the stored map is cleared
+  rather than left stale.
 - `TestInstance_Resume_EmptyWorktreePathRejected` — a record with no worktree
   path fails before port probes or workloads; no `.env`, git HEAD, or process
   start uses the caller's cwd.
 
 ### Status (`pkg/status/status_test.go`)
 
-All three cases must set `State: registry.StateRunning`; `initStatusRepo`
+All four cases must set `State: registry.StateRunning`; `initStatusRepo`
 creates suspended records, and `LiveHealth` returns `Unknown` for suspended
 instances before any check runs.
 
@@ -318,7 +332,8 @@ instances before any check runs.
 
 - [ ] `plax up` records the pre-spawn worktree HEAD for every successfully
       started native process.
-- [ ] `plax resume` replaces the boot commits with the current worktree HEAD.
+- [ ] `plax resume` replaces the boot commits with the current worktree HEAD
+      and clears stale entries when the blueprint has no native processes.
 - [ ] After `git reset --hard <other-sha>`, `plax status` reports the health
       dimension as drift naming the boot and current SHAs, and `plax ls`
       shows the instance unhealthy.

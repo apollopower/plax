@@ -118,9 +118,10 @@ ResolveRef(repoRoot, ref) -> (RefResolution, error)
       ⚠ Do not interpolate git's fetch output here: it can contain the
         remote URL or embedded credentials. The warning is a fixed,
         sanitized sentence; the existing fatal fetch error is unchanged.
-   e. Fetch failed and no local ref: return "cannot fetch PR #N — does the
-      remote have a PR with that number?" with no git output appended. The
-      existing message is kept; its interpolated fetch output is removed
+   e. Fetch failed and no local ref: return "cannot fetch PR #N — check that
+      'origin' is configured and reachable and that a PR with that number
+      exists" with no git output appended. The message keeps a fixed,
+      sanitized diagnostic hint; interpolated fetch output is removed
       because it can contain the remote URL or embedded credentials.
 4. Explicit "refs/..." that is not exactly `refs/pull/<digits>/head`:
    verify as today, then peel the selected ref to a full commit. This is
@@ -224,7 +225,7 @@ plax up [--ref <ref>] <name>
 | Failure mode | Expected behavior |
 |---|---|
 | PR ref fetch fails, local ref exists | Fixed warning with local SHA → proceed; no fetch output, no credential leak, no silent stale boot |
-| PR ref fetch fails, no local ref | "cannot fetch PR #N" error with no git output → exit 1 before side effects; no credential leak |
+| PR ref fetch fails, no local ref | "cannot fetch PR #N — check that 'origin' is configured and reachable and that a PR with that number exists" with no git output → exit 1; no credential leak |
 | `origin` remote missing | Same fallback/error split as any fetch failure |
 | PR number is not an integer | Existing `--ref` parse error → exit 1 |
 | Explicit `refs/pull/N/merge` or malformed pull ref | Treated as an explicit ref → verified locally, never refreshed |
@@ -285,6 +286,11 @@ plax up [--ref <ref>] <name>
   PR head.
 
 ### CLI / end-to-end tests
+
+- `TestInstance_Up_WithResolvedCommitPinsBranch` (`pkg/instance`) — set
+  `Deps.ResolvedRef` to a ref that then moves and `Deps.ResolvedCommit` to
+  the pre-move SHA; after `Up`, the worktree HEAD equals `ResolvedCommit`,
+  proving the wiring selects `CreateFromCommit` rather than the named ref.
 
 - `TestEndToEnd_UpWithRefRefreshesPRHead` (`cmd/plax/e2e_test.go`,
   Postgres-gated) — seed a bare origin with `refs/pull/7/head`; `up --ref 7`;

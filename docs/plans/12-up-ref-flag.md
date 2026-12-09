@@ -223,7 +223,7 @@ a live description of the worktree's current HEAD.
 | Default | No `--ref` → branch from repo-root HEAD (unchanged from today) |
 | Exit 0 | Instance created from specified ref |
 | Exit 1 | Ref resolution fails (ref not found, fetch failed, invalid PR number) |
-| Stderr | "creating branch and worktree from <ref>…" when `--ref` is used |
+| Stderr | "creating branch and worktree from <ref> @ <short sha>…" when `--ref` is used (Plan 25 adds the resolved commit) |
 | Summary | No change — the summary already prints the branch name (`plax/<name>`). The worktree sits at the source ref's commit. |
 
 ### `--ref` argument format
