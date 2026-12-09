@@ -120,22 +120,26 @@ check passes.
 ### Recording boot commits in `resume`
 
 ```text
-1. After the suspended instance passes port/container/env checks:
-   if rec.WorktreePath == "": warn and skip the commit lookup; do not call
-   WorktreeHead with an empty path. Otherwise resolve the worktree HEAD once,
-   with the same warn-and-continue rule.
-2. Restart containers and spawn processes.
-3. Rebuild processCommits from the current HEAD and replace the stored map,
+1. Before port probes, .env access, or workloads: reject
+   rec.WorktreePath == "" with a clear "record has no worktree path; run
+   down and up" error. Never join "" into a relative .env path or process
+   workdir.
+2. After the suspended instance passes port/container/env checks: resolve
+   the worktree HEAD once, with the warn-and-continue rule.
+3. Restart containers and spawn processes.
+4. Rebuild processCommits from the current HEAD and replace the stored map,
    alongside PIDs/PIDStarts, before saving the running record.
    ⚠ Use the same skip-empty rule: a failed HEAD lookup leaves the map
      empty rather than storing `""`. Replacing the map always drops entries
      for processes that no longer exist.
 ```
 
-⚠ `resume` starts from a registry record whose worktree path may be empty.
-The existing resume path will fail when it tries to use that path, but the
-boot-commit lookup must not run first and silently record git HEAD from the
-caller's current directory.
+⚠ The empty-path guard must run before any workload starts. `resume.go`
+builds `filepath.Join(rec.WorktreePath, ".env")` and
+`filepath.Join(rec.WorktreePath, proc.Workdir)`, and `process.Spawn` accepts
+an empty or relative `Dir`; an empty record path can therefore launch a
+process in the caller's current directory instead of failing. Do not rely on
+a later error.
 
 ⚠ Suspend does not clear `ProcessCommits`. The map is replaced on resume, and
 a suspended record is never compared because runtime checks are skipped.
@@ -181,6 +185,22 @@ LiveHealth:
 `status` remains read-only: it performs `git rev-parse` but never writes the
 registry.
 
+### Any HEAD movement counts
+
+A normal `git commit` in the worktree also moves HEAD and flags `process-commit`
+drift, even though the commit itself does not rewrite the files the process
+already loaded. This is deliberate and matches issue #96's acceptance ("an
+instance whose HEAD hasn't moved reports no drift"):
+
+- The observed failure was `git reset --hard` to a newer PR head, which can
+  be a descendant of the boot commit. A descendant-only rule
+  (`git merge-base --is-ancestor`) would miss exactly that case.
+- Without a snapshot of the files the process loaded, no commit-based check
+  can distinguish a hot-reloaded forward commit from a stale process.
+- The signal is conservative: "the process did not start from the current
+  commit." Document the commit-then-verify consequence in the guide and
+  manual, and test a forward commit.
+
 ### Health after remediation
 
 Suspend + resume writes the current HEAD into every process entry and
@@ -218,7 +238,7 @@ No new flags or commands.
 | Record predates `ProcessCommits` | Skip the check → no new drift for old instances |
 | No native processes | Skip the check → no result |
 | Worktree path empty during status/verify | Skip the check without running git; the code dimension may still report OK, so treat a missing path as an invariant violation owned by attach/exec/doctor |
-| Worktree path empty during resume | Warn, skip the commit lookup, then follow the existing resume failure path; never record a fabricated commit |
+| Worktree path empty during resume | Reject before port probes, `.env` access, or workloads → clear error; no relative cwd fallback |
 | Worktree HEAD unreadable during status/verify | Skip only this check → other checks still decide health; no process-commit result is fabricated |
 | Worktree reset to another commit | `process-commit` fails naming both short SHAs → status drift, verify non-zero |
 | Worktree reset back to the boot commit | Check passes → no drift |
@@ -241,6 +261,8 @@ No new flags or commands.
   current commit → one passing `process-commit` result.
 - `TestVerify_ProcessCommits_Drifted` — one process has a different commit →
   a failing result naming the process and both short SHAs.
+- `TestVerify_ProcessCommits_ForwardCommitDrifts` — a commit made on top of
+  the boot commit still fails the check, documenting the conservative rule.
 - `TestVerify_ProcessCommits_LegacyRecordSkipped` — nil/empty map → no
   results.
 - `TestVerify_ProcessCommits_EmptyValueIgnored` — an entry holding `""` is
@@ -262,9 +284,9 @@ No new flags or commands.
   equals the worktree HEAD captured before spawn.
 - `TestInstance_Resume_ReplacesProcessCommits` — reset the worktree, resume,
   and confirm every entry is the new HEAD.
-- `TestInstance_Resume_EmptyWorktreePathSkipsCommitLookup` — a record with
-  no worktree path never resolves git HEAD and never records an unrelated
-  commit; the existing resume failure path still applies.
+- `TestInstance_Resume_EmptyWorktreePathRejected` — a record with no worktree
+  path fails before port probes or workloads; no `.env`, git HEAD, or process
+  start uses the caller's cwd.
 
 ### Status (`pkg/status/status_test.go`)
 
@@ -308,9 +330,11 @@ instances before any check runs.
 - [ ] Records written before this change still load and report no process
       drift.
 - [ ] Suspended instances skip the check.
-- [ ] A record with an empty worktree path skips the check (and resume skips
-      the boot-commit lookup) without reading git HEAD from the caller's
-      current directory.
+- [ ] A record with an empty worktree path is rejected by `resume` before any
+      workload starts, and skipped by `status`/`verify` without reading git
+      HEAD from the caller's current directory.
+- [ ] A normal forward commit also reports process-commit drift, and that
+      consequence is documented and tested.
 - [ ] Registry, verify, lifecycle, status, and configured E2E tests pass with
       the race detector; `gofmt`, `go vet`, `golangci-lint`, and `make check`
       pass.

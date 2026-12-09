@@ -155,11 +155,12 @@ func Create(repoRoot, name, sourceRef string) (string, error) {
 ⚠ `BaseRef`/`BaseCommit` are not always the repo root's HEAD. In current
    `up.go`, an instance started with `--ref` records `BaseRef = ResolvedRef`
    and `BaseCommit` = the worktree's HEAD at creation; only an instance
-   without `--ref` falls back to `HeadRef(deps.RepoRoot)`. `SourceRef` still
-   records the user's original input. The record therefore carries "built
-   from PR #3861 at 6a89294"; status uses the live PR head for code drift
-   while `BaseCommit` preserves the booted commit. Plan 25 relies on
-   `BaseCommit` carrying the resolved start commit.
+   without `--ref` or `--parent` falls back to `HeadRef(deps.RepoRoot)`.
+   `SourceRef` still records the user's original input. The record therefore
+   carries "built from PR #3861 at 6a89294" (or the parent's exact HEAD for a
+   stacked child); status uses the live PR head for code drift while
+   `BaseCommit` preserves the booted commit. Plan 25 relies on `BaseCommit`
+   carrying the resolved start commit.
 
 ### Up changes
 
@@ -205,8 +206,9 @@ BaseCommit: baseCommit,
 ```
 
 `BaseRef`/`BaseCommit` are provenance for the instance's start point: the
-resolved `--ref` and worktree HEAD when one was used, or the repo-root HEAD
-otherwise. They are not a live description of the worktree's current HEAD.
+resolved `--ref` (or the parent's exact HEAD for `--parent`) and worktree
+HEAD when one was used, or the repo-root HEAD for a plain `up`. They are not
+a live description of the worktree's current HEAD.
 
 ---
 

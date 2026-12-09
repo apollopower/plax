@@ -161,10 +161,12 @@ runUp:
 
 up.go branch creation:
  if Deps.SourceRef != "" && Deps.ResolvedCommit != "":
-     worktree.Create(repoRoot, name, Deps.ResolvedCommit)
+     worktree.CreateFromCommit(repoRoot, name, Deps.ResolvedCommit)
  else:
      existing path (ResolvedRef, or repo-root HEAD; --parent unchanged)
- ⚠ Creating from the resolved commit, not the named ref, closes the window
+ ⚠ Use the existing CreateFromCommit helper, not Create with a SHA: it
+   enforces the full-40-hex invariant and matches the stacked-child path.
+   Creating from the resolved commit, not the named ref, closes the window
    where the ref moves between resolution and checkout. The printed SHA and
    the booted commit are then identical.
 
@@ -231,7 +233,7 @@ plax up [--ref <ref>] <name>
 | PR ref is refreshed by another instance | `status` code drift tracks the refreshed pull head → reports behind; `BaseCommit` keeps the booted SHA |
 | PR force-pushed (non-fast-forward) | Forced fetch updates the local ref → new head is used |
 | Annotated tag input | Peeled to its commit for display and creation → the shown SHA matches the checkout |
-| Ref moves between resolve and create | Branch is created from `ResolvedCommit` → printed SHA and booted commit still match |
+| Ref moves between resolve and create | `CreateFromCommit` pins the resolved SHA → printed SHA and booted commit still match |
 | Explicit non-pull `refs/...` | Verified and peeled locally as today → no network access |
 | Local ref is current | Fetch updates it in place → same SHA, no warning |
 | User is offline with a local ref | Warning plus the SHA used → provisioning continues |
@@ -265,9 +267,10 @@ plax up [--ref <ref>] <name>
   fails in `ResolveRef`; no partial resolution reaches `git branch`.
 - `TestWorktree_ResolveRefEmptyHasNoCommit` — the empty ref returns the zero
   resolution.
-- `TestWorktree_CreatePinsResolvedCommit` — with a ref that still moves,
-  creating from `ResolvedCommit` checks out exactly that commit, so the
-  displayed SHA equals the worktree HEAD.
+- `TestWorktree_CreateFromCommitPinsResolvedSHA` — with a ref that still
+  moves, creating through `CreateFromCommit` checks out exactly that commit,
+  so the displayed SHA equals the worktree HEAD; a non-40-hex value is
+  rejected like the stacked-child path.
 - Update the existing `ResolveRef` tests to assert `Ref` and `Commit` on the
   new result type. The PR fixtures must gain a bare `origin`; a local-only
   fixture would now exercise the offline-fallback path instead of the fetch.
@@ -315,8 +318,10 @@ assertion is preferred because it proves the warning reaches the user.
 - [ ] A revision that cannot be peeled to a commit (such as a tag pointing
       at a tree) fails in `ResolveRef` before any side effect.
 - [ ] Branch, tag, SHA, and `--parent` resolution are unchanged; annotated
-      tags report and check out their commit SHA, and branch creation pins the
-      resolved commit so the printed SHA matches the worktree.
+      tags report and check out their commit SHA.
+- [ ] Branch creation uses `CreateFromCommit` with the resolved SHA for
+      `--ref`, so the printed SHA matches the worktree and a ref that moves
+      after resolution cannot change the checkout.
 - [ ] The offline fallback warning is a fixed sentence with a short SHA and
       never includes git fetch output or a remote URL.
 - [ ] Unit tests pass with the race detector; the configured E2E scenario
