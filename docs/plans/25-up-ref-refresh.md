@@ -20,8 +20,10 @@ pkg/worktree/
   worktree.go        # RefResolution result; forced PR ref fetch and offline fallback
   worktree_test.go   # refetch, fallback, explicit-pull-ref, and commit tests
 pkg/instance/
-  instance.go        # Deps.ResolvedCommit for the up summary
+  instance.go        # Deps.ResolvedCommit for branch creation and the summary
   up.go              # "from <source> @ <short sha>" progress line
+pkg/status/
+  status_test.go     # documents that PR code drift tracks the live pull head
 cmd/plax/
   main.go            # consume RefResolution; print the non-fatal warning
   e2e_test.go        # configured E2E: PR head advances between two ups
@@ -48,7 +50,9 @@ type RefResolution struct {
     Ref string
 
     // Commit is the full 40-hex commit git branch will check out. Annotated
-    // tags are peeled to their commit. Empty only when Ref is empty.
+    // tags are peeled to their commit. Non-empty whenever Ref is non-empty;
+    // a ref that cannot be peeled to a commit is an error, not a partial
+    // resolution.
     Commit string
 
     // Warning is a non-fatal resolution warning, such as a PR ref served
@@ -122,7 +126,8 @@ ResolveRef(repoRoot, ref) -> (RefResolution, error)
    ⚠ Peel with `<ref>^{commit}`. Plain `git rev-parse <tag>` returns the
      annotated tag object's SHA, not the commit `git branch` checks out.
    ⚠ A revision that resolves to an object but not a commit (for example a
-     tag pointing at a tree) fails during `git branch`, exactly as today.
+     tag pointing at a tree) is a `ResolveRef` error before any side effect.
+     Do not defer that failure to `git branch`.
 ```
 
 ⚠ A failed refresh must never silently reuse the local ref. The warning is
@@ -165,12 +170,29 @@ up.go progress line:
      "creating branch and worktree..."   // unchanged, including --parent
 ```
 
-The short form is the first seven hex characters. If a resolution ever
-returns a non-empty `Ref` with an empty `Commit` (should not happen), fall
-back to `Ref` and omit the `@` suffix rather than printing a partial SHA.
-The summary remains on stderr; the full commit stays available through
-`git rev-parse HEAD` in the worktree and through the registry's
-`BaseCommit`. `BaseRef` still records the resolved ref, not the SHA.
+The short form is the first seven hex characters. A non-empty `Ref` always
+has a non-empty `Commit`; a resolution that cannot produce a commit is an
+error, so there is no partial-SHA fallback. The summary remains on stderr;
+the full commit stays available through `git rev-parse HEAD` in the worktree
+and through the registry's `BaseCommit`. `BaseRef` still records the
+resolved ref, not the SHA.
+
+### Status and the shared PR ref
+
+`status.resolveBase` prefers `BaseRef` whenever it resolves. For a PR
+instance that ref is `refs/pull/N/head`, which is mutable and is refreshed
+by any `up --ref N`, including another instance's `up`. An existing
+instance's code dimension can therefore start reporting "behind" when the
+PR advances, even if this instance did nothing.
+
+Keep that behavior: the code dimension answers "is this instance behind its
+base?", and the base for a PR instance is the PR's current head. Pinning it
+to `BaseCommit` would hide exactly the staleness issue 96 is about.
+
+Do document it. `BaseCommit` still records the exact commit the instance
+booted from; `BaseRef` is the live PR head used for drift. Add a status test
+showing that refreshing the pull ref reports code drift while `BaseCommit`
+retains the start commit.
 
 ## CLI specification
 
@@ -199,6 +221,8 @@ plax up [--ref <ref>] <name>
 | `origin` remote missing | Same fallback/error split as any fetch failure |
 | PR number is not an integer | Existing `--ref` parse error → exit 1 |
 | Fetch succeeds, ref is not resolvable | Error → exit 1; never reuse the pre-fetch value |
+| Revision is not a commit (tag at a tree) | `ResolveRef` error → exit 1 before branch creation |
+| PR ref is refreshed by another instance | `status` code drift tracks the refreshed pull head → reports behind; `BaseCommit` keeps the booted SHA |
 | PR force-pushed (non-fast-forward) | Forced fetch updates the local ref → new head is used |
 | Annotated tag input | Peeled to its commit for display and creation → the shown SHA matches the checkout |
 | Ref moves between resolve and create | Branch is created from `ResolvedCommit` → printed SHA and booted commit still match |
@@ -226,13 +250,25 @@ plax up [--ref <ref>] <name>
 - `TestWorktree_ResolveRefReturnsCommitForBranchTagSHA` — branch, annotated
   tag, and full/abbreviated SHA inputs all populate `Commit` with a 40-hex
   commit; the annotated tag is peeled, not returned as a tag-object SHA.
+- `TestWorktree_ResolveRefNonCommitRevisionFails` — a tag pointing at a tree
+  fails in `ResolveRef`; no partial resolution reaches `git branch`.
 - `TestWorktree_ResolveRefEmptyHasNoCommit` — the empty ref returns the zero
   resolution.
 - `TestWorktree_CreatePinsResolvedCommit` — with a ref that still moves,
   creating from `ResolvedCommit` checks out exactly that commit, so the
   displayed SHA equals the worktree HEAD.
 - Update the existing `ResolveRef` tests to assert `Ref` and `Commit` on the
-  new result type; rename them only if the signatures change materially.
+  new result type. The PR fixtures must gain a bare `origin`; a local-only
+  fixture would now exercise the offline-fallback path instead of the fetch.
+  Keep a separate no-`origin` fixture for the fallback assertions.
+
+### Status test (`pkg/status/status_test.go`)
+
+- `TestStatus_CodeDrift_PRRefAdvanceReportsBehind` — a record with
+  `BaseRef: refs/pull/7/head`, `BaseCommit: <old head>`, and a moved local
+  pull ref reports code drift against the refreshed ref; `BaseCommit` keeps
+  the booted SHA. This documents that PR starts intentionally track the live
+  PR head.
 
 ### CLI / end-to-end tests
 
@@ -261,6 +297,11 @@ assertion is preferred because it proves the warning reaches the user.
       before any side effect.
 - [ ] Explicit `refs/pull/N/head` refreshes; other explicit `refs/...`
       inputs remain local-only.
+- [ ] `status` continues to measure code drift against the live PR head
+      (`BaseRef`); refreshing that shared ref can report an existing instance
+      as behind, and `BaseCommit` preserves the commit it booted from.
+- [ ] A revision that cannot be peeled to a commit (such as a tag pointing
+      at a tree) fails in `ResolveRef` before any side effect.
 - [ ] Branch, tag, SHA, and `--parent` resolution are unchanged; annotated
       tags report and check out their commit SHA, and branch creation pins the
       resolved commit so the printed SHA matches the worktree.
@@ -277,7 +318,7 @@ No new external modules.
 - Standard library: `os/exec` (fetch and rev-parse), `strconv` (PR parsing,
   already imported), `strings` (prefix/trim handling), and `regexp` if the
   explicit pull-ref matcher is implemented as a pattern.
-- Existing internal packages: `pkg/worktree`, `pkg/instance`, and the
-  existing `github.com/alecthomas/kong` CLI structs.
+- Existing internal packages: `pkg/worktree`, `pkg/instance`, `pkg/status`,
+  and the existing `github.com/alecthomas/kong` CLI structs.
 - No `gh` dependency: `git fetch origin +refs/pull/N/head:...` works with
   any remote that exposes pull refs, and the fallback covers no-network use.

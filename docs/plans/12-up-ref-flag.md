@@ -156,8 +156,9 @@ func Create(repoRoot, name, sourceRef string) (string, error) {
    `up.go`, an instance started with `--ref` records `BaseRef = ResolvedRef`
    and `BaseCommit` = the worktree's HEAD at creation; only an instance
    without `--ref` falls back to `HeadRef(deps.RepoRoot)`. `SourceRef` still
-   records the user's original input. Together, the drift report can say
-   "instance built from PR #3861 at 6a89294". Plan 25 relies on
+   records the user's original input. The record therefore carries "built
+   from PR #3861 at 6a89294"; status uses the live PR head for code drift
+   while `BaseCommit` preserves the booted commit. Plan 25 relies on
    `BaseCommit` carrying the resolved start commit.
 
 ### Up changes

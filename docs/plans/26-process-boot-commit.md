@@ -84,8 +84,11 @@ all <N> process(es) booted from the current worktree HEAD
 
 Both callers resolve HEAD themselves with the existing
 `worktree.WorktreeHead(rec.WorktreePath)` and skip the check when it errors.
-`verify` imports `pkg/worktree`; that is safe because `worktree` imports no
-internal packages, so there is no cycle.
+They must also skip when `rec.WorktreePath` is empty: `WorktreeHead("")` does
+not error, because `exec.Cmd.Dir == ""` runs git in the process's current
+directory — the repo root or an unrelated repository. `verify` imports
+`pkg/worktree`; that is safe because `worktree` imports no internal packages,
+so there is no cycle.
 
 ## Algorithms
 
@@ -137,7 +140,8 @@ RunVerify:
  1. Existing static env and dependency checks.
  2. If rec.State == StateRunning:
     a. Existing TCP probe (when RuntimeChecks) and process liveness.
-    b. _, current, err := worktree.WorktreeHead(rec.WorktreePath)
+    b. If rec.WorktreePath == "" → current = "" (skip this check).
+       Otherwise _, current, err := worktree.WorktreeHead(rec.WorktreePath);
        ⚠ err != nil → pass "" so CheckProcessCommits returns no results.
           A missing worktree already surfaces in the code dimension; do not
           manufacture a second unhealthy reason.
@@ -155,7 +159,9 @@ treated as drift.
 ```text
 LiveHealth:
  1. Suspended → Unknown, unchanged.
- 2. Resolve the worktree HEAD, ignoring the error to "".
+ 2. If rec.WorktreePath == "" → current = "". Otherwise resolve the worktree
+    HEAD, ignoring the error to "". Never call WorktreeHead with an empty
+    path: it would read git HEAD from the process working directory.
  3. results := CheckServices(...) + CheckProcesses(...)
     results += CheckProcessCommits(current, rec.ProcessCommits)
  4. Any failed result → Drift; the detail joins the failures, so the stale
@@ -198,11 +204,12 @@ No new flags or commands.
 
 | Failure mode | Expected behavior |
 |---|---|
-| Worktree HEAD unreadable during `up`/`resume` | Warn → spawn anyway with no boot commits; no false healthy claim |
+| Worktree HEAD unreadable during `up`/`resume` | Warn → spawn anyway with no boot commits; detection is unavailable, not silently healthy |
 | Process spawn fails | Omit that process from PIDs, PIDStarts, and ProcessCommits → existing rollback |
 | Record predates `ProcessCommits` | Skip the check → no new drift for old instances |
 | No native processes | Skip the check → no result |
-| Worktree HEAD unreadable during status/verify | Skip the check → other dimensions report the missing worktree |
+| Worktree path empty during status/verify | Skip the check without running git → other dimensions report the missing worktree |
+| Worktree HEAD unreadable during status/verify | Skip only this check → other checks still decide health; no process-commit result is fabricated |
 | Worktree reset to another commit | `process-commit` fails naming both short SHAs → status drift, verify non-zero |
 | Worktree reset back to the boot commit | Check passes → no drift |
 | Suspend + resume | Boot commits replaced with the current HEAD → warning clears |
@@ -233,6 +240,9 @@ No new flags or commands.
 - `TestVerify_RunVerify_ProcessCommitDriftIsUnhealthy` — a running record
   with a drifted boot commit marks the instance unhealthy and returns a
   `VerificationError`.
+- `TestVerify_RunVerify_EmptyWorktreePathSkipsProcessCommits` — a running
+  record with a non-empty map but no worktree path produces no
+  `process-commit` result and never runs git in the caller's cwd.
 - `TestVerify_RunVerify_SuspendedSkipsProcessCommits` — a suspended record
   with a drifted map produces no `process-commit` result.
 
@@ -258,6 +268,9 @@ instances before any check runs.
 - `TestStatus_Health_LegacyRecordNoProcessCommits` — a running record without
   the field plus a live TCP listener/port so the other checks pass → `OK`
   with no `process-commit` result.
+- `TestStatus_Health_EmptyWorktreePathSkipsProcessCommitCheck` — a running
+  record with boot commits but an empty worktree path does not run git in the
+  caller's cwd; health is decided by the remaining checks.
 
 ### End-to-end (`cmd/plax/e2e_test.go`, Postgres-gated)
 
@@ -282,6 +295,8 @@ instances before any check runs.
 - [ ] Records written before this change still load and report no process
       drift.
 - [ ] Suspended instances skip the check.
+- [ ] A record with an empty worktree path skips the check without reading
+      git HEAD from the caller's current directory.
 - [ ] Registry, verify, lifecycle, status, and configured E2E tests pass with
       the race detector; `gofmt`, `go vet`, `golangci-lint`, and `make check`
       pass.
