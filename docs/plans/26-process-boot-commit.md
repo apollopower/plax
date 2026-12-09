@@ -29,6 +29,8 @@ pkg/verify/
 pkg/status/
   status.go          # include the check in LiveHealth
   status_test.go     # health drift after a worktree reset
+pkg/worktree/
+  worktree.go        # unchanged; verify/status call its existing WorktreeHead
 cmd/plax/guide.md    # drift model and verify battery
 docs/manual.md       # drift model and verify battery
 docs/plans/index.md  # phase 26 inventory entry
@@ -53,16 +55,18 @@ type InstanceRecord struct {
 }
 ```
 
-No registry version bump: `omitempty` makes old records load unchanged, and a
-missing map means "detection unavailable", never "healthy". Keys are process
-names; values are full 40-hex SHAs.
+No registry version bump: `omitempty` makes old records load unchanged. A
+missing or empty map means detection is unavailable: the commit check
+produces no result and the other live checks decide health. Keys are process
+names; values are full 40-hex commit SHAs.
 
 ### `pkg/verify`
 
 ```go
 // CheckProcessCommits compares each process's recorded boot commit with the
 // worktree's current commit. currentCommit == "" means the worktree HEAD
-// could not be read; no results are produced in that case.
+// could not be read; no results are produced in that case. Entries with an
+// empty boot commit are ignored rather than reported as drift.
 func CheckProcessCommits(currentCommit string, bootCommits map[string]string) []CheckResult
 ```
 
@@ -79,8 +83,9 @@ all <N> process(es) booted from the current worktree HEAD
 ```
 
 Both callers resolve HEAD themselves with the existing
-`worktree.WorktreeHead(rec.WorktreePath)` and skip the check when it errors;
-`verify` therefore gains no dependency on the worktree package.
+`worktree.WorktreeHead(rec.WorktreePath)` and skip the check when it errors.
+`verify` imports `pkg/worktree`; that is safe because `worktree` imports no
+internal packages, so there is no cycle.
 
 ## Algorithms
 
@@ -89,11 +94,14 @@ Both callers resolve HEAD themselves with the existing
 ```text
 1. After the worktree exists and before any process spawns:
    _, bootCommit, err := worktree.WorktreeHead(worktreePath)
-   ⚠ On error, warn to stderr and leave bootCommit empty. Detection is
+   ⚠ On error, warn to stderr and set bootCommit = "". Detection is
      unavailable, but provisioning still succeeds.
 2. Spawn processes exactly as today.
-3. For each process that spawned successfully, set
-   processCommits[proc.Name] = bootCommit.
+3. For each process that spawned successfully AND bootCommit != "",
+   set processCommits[proc.Name] = bootCommit.
+   ⚠ Never insert an empty value. A map with `""` entries would compare
+     against the real HEAD and report false drift; an absent map is the
+     explicit "no detection" signal.
 4. Persist ProcessCommits alongside PIDs and PIDStarts in the registry
    record.
 ```
@@ -114,6 +122,9 @@ check passes.
 2. Restart containers and spawn processes.
 3. Rebuild processCommits from the current HEAD and replace the stored map,
    alongside PIDs/PIDStarts, before saving the running record.
+   ⚠ Use the same skip-empty rule: a failed HEAD lookup leaves the map
+     empty rather than storing `""`. Replacing the map always drops entries
+     for processes that no longer exist.
 ```
 
 ⚠ Suspend does not clear `ProcessCommits`. The map is replaced on resume, and
@@ -134,8 +145,10 @@ RunVerify:
  3. Existing database checks and health save.
 ```
 
-⚠ Empty `ProcessCommits` (old record, no native processes) produces no
-results and does not change health.
+⚠ Empty `ProcessCommits` (old record, no native processes, or a failed boot
+or current HEAD read) produces no results and does not change health. The
+same applies to individual empty values, which are ignored rather than
+treated as drift.
 
 ### Comparison in `status`
 
@@ -213,6 +226,8 @@ No new flags or commands.
   a failing result naming the process and both short SHAs.
 - `TestVerify_ProcessCommits_LegacyRecordSkipped` — nil/empty map → no
   results.
+- `TestVerify_ProcessCommits_EmptyValueIgnored` — an entry holding `""` is
+  ignored and cannot produce false drift.
 - `TestVerify_ProcessCommits_UnknownHeadSkipped` — empty current commit → no
   results.
 - `TestVerify_RunVerify_ProcessCommitDriftIsUnhealthy` — a running record
@@ -230,12 +245,19 @@ No new flags or commands.
 
 ### Status (`pkg/status/status_test.go`)
 
-- `TestStatus_Health_FlagsStaleProcessCommit` — using `initStatusRepo`, build
-  a record whose boot commit is the parent commit, reset the worktree to a
-  new commit, and assert `Health.Level == Drift` with the stale detail.
-- `TestStatus_Health_ProcessCommitCurrent` — a matching commit stays `OK`.
-- `TestStatus_Health_LegacyRecordNoProcessCommits` — a record without the
-  field stays `OK` when other live checks pass.
+All three cases must set `State: registry.StateRunning`; `initStatusRepo`
+creates suspended records, and `LiveHealth` returns `Unknown` for suspended
+instances before any check runs.
+
+- `TestStatus_Health_FlagsStaleProcessCommit` — a running record whose boot
+  commit is the parent commit, with the worktree reset to a new commit →
+  `Health.Level == Drift` with the stale detail.
+- `TestStatus_Health_ProcessCommitCurrent` — a running record whose boot
+  commit matches HEAD; the single passing `process-commit` result keeps
+  health `OK`.
+- `TestStatus_Health_LegacyRecordNoProcessCommits` — a running record without
+  the field plus a live TCP listener/port so the other checks pass → `OK`
+  with no `process-commit` result.
 
 ### End-to-end (`cmd/plax/e2e_test.go`, Postgres-gated)
 

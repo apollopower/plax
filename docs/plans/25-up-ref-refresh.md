@@ -47,8 +47,8 @@ type RefResolution struct {
     // caller branches from the repo-root HEAD.
     Ref string
 
-    // Commit is the full 40-hex commit Ref resolves to. Empty only when
-    // Ref is empty.
+    // Commit is the full 40-hex commit git branch will check out. Annotated
+    // tags are peeled to their commit. Empty only when Ref is empty.
     Commit string
 
     // Warning is a non-fatal resolution warning, such as a PR ref served
@@ -72,8 +72,9 @@ type Deps struct {
     // ... existing fields ...
 
     // ResolvedCommit is the exact commit ResolvedRef pointed to at
-    // resolution time. Displayed in the up summary; empty when no --ref
-    // was used.
+    // resolution time. It is both displayed in the up summary and passed
+    // to branch creation, so the printed SHA is the checked-out commit even
+    // if the ref moves in between. Empty when no --ref was used.
     ResolvedCommit string
 }
 ```
@@ -101,20 +102,25 @@ ResolveRef(repoRoot, ref) -> (RefResolution, error)
         git fetch origin +refs/pull/N/head:refs/pull/N/head
       ⚠ The leading "+" is required. A force-pushed PR head must replace
         the local ref; a plain fetch refuses a non-fast-forward update.
-   c. Fetch succeeded: resolve fetchRef to a full SHA and return
-      {Ref: fetchRef, Commit: sha, Warning: ""}.
+   c. Fetch succeeded: peel fetchRef to a full commit and return
+      {Ref: fetchRef, Commit: commit, Warning: ""}.
    d. Fetch failed and RefExists(fetchRef):
-      resolve the local ref and return
-      {Ref: fetchRef, Commit: localSHA,
-       Warning: "could not refresh PR #N (<cause>); using local
+      peel the local ref and return
+      {Ref: fetchRef, Commit: localCommit,
+       Warning: "could not refresh PR #N from origin; using local
                  refs/pull/N/head at <short sha>"}.
+      ⚠ Do not interpolate git's fetch output here: it can contain the
+        remote URL or embedded credentials. The warning is a fixed,
+        sanitized sentence; the existing fatal fetch error is unchanged.
    e. Fetch failed and no local ref: return the existing
       "cannot fetch PR #N — does the remote have a PR with that number?"
       error. No partial resolution.
-4. Explicit "refs/..." that is not a pull head: verify as today, then
-   resolve the selected ref to a full SHA.
+4. Explicit "refs/..." that is not a pull head: verify as today, then peel
+   the selected ref to a full commit.
 5. Branch, tag, or commit SHA: use the existing local-then-origin/ rule,
-   then resolve the selected ref to a full SHA.
+   then peel the selected ref to a full commit.
+   ⚠ Peel with `<ref>^{commit}`. Plain `git rev-parse <tag>` returns the
+     annotated tag object's SHA, not the commit `git branch` checks out.
    ⚠ A revision that resolves to an object but not a commit (for example a
      tag pointing at a tree) fails during `git branch`, exactly as today.
 ```
@@ -129,9 +135,8 @@ local value.
 ⚠ Do not delete `refs/pull/*` on `down`. Cleanup is unnecessary once every
 `up` refreshes, and deleting a ref would make an offline retry impossible.
 
-⚠ `git fetch` diagnostics may include the remote URL. Keep the warning to
-the first useful line, matching the existing fetch-error convention, and do
-not add a new credential-bearing dump.
+⚠ The fallback warning is a fixed sentence with a short SHA, never git's
+fetch output: remote diagnostics can carry a URL with credentials.
 
 ### Up wiring
 
@@ -144,6 +149,15 @@ runUp:
     deps.ResolvedCommit = res.Commit
  5. Continue with the existing up lifecycle.
 
+up.go branch creation:
+ if Deps.SourceRef != "" && Deps.ResolvedCommit != "":
+     worktree.Create(repoRoot, name, Deps.ResolvedCommit)
+ else:
+     existing path (ResolvedRef, or repo-root HEAD; --parent unchanged)
+ ⚠ Creating from the resolved commit, not the named ref, closes the window
+   where the ref moves between resolution and checkout. The printed SHA and
+   the booted commit are then identical.
+
 up.go progress line:
  if Deps.SourceRef != "":
      "creating branch and worktree from <SourceRef> @ <short ResolvedCommit>..."
@@ -151,9 +165,12 @@ up.go progress line:
      "creating branch and worktree..."   // unchanged, including --parent
 ```
 
-The short form is the first seven hex characters. The summary remains on
-stderr; the full commit stays available through `git rev-parse HEAD` in the
-worktree and through the registry's `BaseCommit`.
+The short form is the first seven hex characters. If a resolution ever
+returns a non-empty `Ref` with an empty `Commit` (should not happen), fall
+back to `Ref` and omit the `@` suffix rather than printing a partial SHA.
+The summary remains on stderr; the full commit stays available through
+`git rev-parse HEAD` in the worktree and through the registry's
+`BaseCommit`. `BaseRef` still records the resolved ref, not the SHA.
 
 ## CLI specification
 
@@ -169,20 +186,23 @@ plax up [--ref <ref>] <name>
 - A failed refresh with a local ref prints the warning and proceeds. `up`
   still exits 0 if the rest of provisioning succeeds.
 - A failed refresh without a local ref exits 1 before any side effect.
-- Branch, tag, SHA, and `--parent` behavior is unchanged.
+- Branch, tag, SHA, and `--parent` resolution are unchanged; every `--ref`
+  creation pins the resolved commit, so the printed SHA is what boots.
 - No new flags, stdout records, or JSON output. Existing exit-code rules hold.
 
 ## Error handling
 
 | Failure mode | Expected behavior |
 |---|---|
-| PR ref fetch fails, local ref exists | Warn with local SHA and fetch cause → proceed; no silent stale boot |
+| PR ref fetch fails, local ref exists | Fixed warning with local SHA → proceed; no fetch output, no credential leak, no silent stale boot |
 | PR ref fetch fails, no local ref | Existing "cannot fetch PR #N" error → exit 1 before side effects |
 | `origin` remote missing | Same fallback/error split as any fetch failure |
 | PR number is not an integer | Existing `--ref` parse error → exit 1 |
 | Fetch succeeds, ref is not resolvable | Error → exit 1; never reuse the pre-fetch value |
 | PR force-pushed (non-fast-forward) | Forced fetch updates the local ref → new head is used |
-| Explicit non-pull `refs/...` | Verified locally as today → no network access |
+| Annotated tag input | Peeled to its commit for display and creation → the shown SHA matches the checkout |
+| Ref moves between resolve and create | Branch is created from `ResolvedCommit` → printed SHA and booted commit still match |
+| Explicit non-pull `refs/...` | Verified and peeled locally as today → no network access |
 | Local ref is current | Fetch updates it in place → same SHA, no warning |
 | User is offline with a local ref | Warning plus the SHA used → provisioning continues |
 | Offline with no local ref | Error → no branch, worktree, or registry record created |
@@ -203,10 +223,14 @@ plax up [--ref <ref>] <name>
   input follows the PR refresh path.
 - `TestWorktree_ResolveRefExplicitNonPullRefNotFetched` — `refs/heads/main`
   is verified locally, not fetched.
-- `TestWorktree_ResolveRefReturnsCommitForBranchTagSHA` — branch, tag, and
-  full/abbreviated SHA inputs all populate `Commit` with a 40-hex SHA.
+- `TestWorktree_ResolveRefReturnsCommitForBranchTagSHA` — branch, annotated
+  tag, and full/abbreviated SHA inputs all populate `Commit` with a 40-hex
+  commit; the annotated tag is peeled, not returned as a tag-object SHA.
 - `TestWorktree_ResolveRefEmptyHasNoCommit` — the empty ref returns the zero
   resolution.
+- `TestWorktree_CreatePinsResolvedCommit` — with a ref that still moves,
+  creating from `ResolvedCommit` checks out exactly that commit, so the
+  displayed SHA equals the worktree HEAD.
 - Update the existing `ResolveRef` tests to assert `Ref` and `Commit` on the
   new result type; rename them only if the signatures change materially.
 
@@ -237,7 +261,11 @@ assertion is preferred because it proves the warning reaches the user.
       before any side effect.
 - [ ] Explicit `refs/pull/N/head` refreshes; other explicit `refs/...`
       inputs remain local-only.
-- [ ] Branch, tag, SHA, and `--parent` resolution are unchanged.
+- [ ] Branch, tag, SHA, and `--parent` resolution are unchanged; annotated
+      tags report and check out their commit SHA, and branch creation pins the
+      resolved commit so the printed SHA matches the worktree.
+- [ ] The offline fallback warning is a fixed sentence with a short SHA and
+      never includes git fetch output or a remote URL.
 - [ ] Unit tests pass with the race detector; the configured E2E scenario
       passes; `gofmt`, `go vet`, `golangci-lint`, and `make check` pass.
 - [ ] Guide, manual, plan 12, and the plan index describe the new behavior.

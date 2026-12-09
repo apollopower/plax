@@ -152,12 +152,13 @@ func Create(repoRoot, name, sourceRef string) (string, error) {
    `plax/<name>`. This is fine — the worktree gets checked out at that
    commit, and the user can later check out branches inside it.
 
-⚠ `worktree.HeadRef(deps.RepoRoot)` (line 169 of `up.go`) still records
-   the repo root's HEAD as `BaseRef`/`BaseCommit` — those are provenance
-   ("what was the repo root when `up` was run?"), not a description of the
-   worktree's contents. The `SourceRef` field records what the user
-   intended to build from. Together, the drift report can say "instance
-   built from PR #3861 (when repo root was at main@abc1234)".
+⚠ `BaseRef`/`BaseCommit` are not always the repo root's HEAD. In current
+   `up.go`, an instance started with `--ref` records `BaseRef = ResolvedRef`
+   and `BaseCommit` = the worktree's HEAD at creation; only an instance
+   without `--ref` falls back to `HeadRef(deps.RepoRoot)`. `SourceRef` still
+   records the user's original input. Together, the drift report can say
+   "instance built from PR #3861 at 6a89294". Plan 25 relies on
+   `BaseCommit` carrying the resolved start commit.
 
 ### Up changes
 
@@ -197,8 +198,9 @@ BaseRef:    baseRef,
 BaseCommit: baseCommit,
 ```
 
-`BaseRef` and `BaseCommit` remain the repo root's HEAD at creation time
-— they are provenance, not the instance's content identity.
+`BaseRef`/`BaseCommit` are provenance for the instance's start point: the
+resolved `--ref` and worktree HEAD when one was used, or the repo-root HEAD
+otherwise. They are not a live description of the worktree's current HEAD.
 
 ---
 
