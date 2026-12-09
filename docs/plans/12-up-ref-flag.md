@@ -104,13 +104,15 @@ to be up to date with main.
 // sourceRef is resolved by ResolveRef before branch creation. The
 // resolution step runs a forced git fetch for PR refs so the current
 // head is used even when the ref already exists locally (Plan 25).
+// Plan 25 routes --ref creation through CreateFromCommit, so this
+// signature remains for the no-ref path.
 func Create(repoRoot, name, sourceRef string) (string, error)
 
 // ResolveRef resolves a user-supplied ref. Plan 25 replaced the original
-// (string, error) result with (RefResolution, error) so callers can print
-// the resolved commit and surface a stale-local-PR warning. See
+// (string, error) result with (RefResolution, error), added a context for
+// cancellation-aware fetches, and surfaces a stale-local-PR warning. See
 // docs/plans/25-up-ref-refresh.md for the current contract.
-func ResolveRef(repoRoot, ref string) (RefResolution, error)
+func ResolveRef(ctx context.Context, repoRoot, ref string) (RefResolution, error)
 ```
 
 ---
@@ -249,8 +251,8 @@ plax up r3861                  # same as today
 | PR fetch fails | `git fetch origin +refs/pull/N/head:refs/pull/N/head` exits non-zero | Local ref present → warn with its SHA and proceed (Plan 25); no local ref → `"cannot fetch PR #N — check that 'origin' is configured and reachable and that a PR with that number exists"`, with no git output. Exit 1. |
 | Named ref not found | Both `git rev-parse <ref>` and `git rev-parse origin/<ref>` fail | `"ref <ref> not found — check the branch name or run 'git fetch'"`. Exit 1. |
 | Explicit ref not found | `git rev-parse --verify refs/...` fails | `"ref <ref> not found"`. Exit 1. |
-| Branch already exists | `git branch <name>` fails (same as today) | Same error as today — the instance name collision is caught before ref resolution. |
-| Instance already exists in registry | `GetInstance` returns true | Same error as today. |
+| Branch already exists | `git branch <name>` fails (same as today) | Same error as today. Plan 25 resolves the ref before `up` checks existence, so a forced PR fetch can happen before the collision error; move the check earlier if avoiding that matters. |
+| Instance already exists in registry | `GetInstance` returns true | Same error as today, also after ref resolution. |
 | Worktree in detached HEAD state | `git branch <sha>` succeeds, worktree HEAD is a bare commit | Normal operation. `SourceRef` in the registry records the original ref. `WorktreeHead` returns `ref=""` for detached HEAD (existing behaviour per plan 10). |
 | --ref combined with Ctrl-C | SIGINT during `git fetch` or `git branch` | Rollback. `git fetch` to a local ref under `refs/pull/` is safe to leave behind; Plan 25 refreshes it on the next `up` rather than skipping the fetch. |
 
@@ -330,6 +332,7 @@ All work uses existing project packages:
 
 Standard library additions:
 
+- `context` — cancellation-aware `ResolveRef` fetch (Plan 25)
 - `strconv` — PR number parsing in `ResolveRef`
 - `os/exec` — `git fetch` in `ResolveRef`
 

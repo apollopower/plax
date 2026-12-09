@@ -30,6 +30,7 @@ cmd/plax/
 cmd/plax/guide.md    # --ref always-current semantics
 docs/
   manual.md                    # --ref semantics and resolution output
+  design.md                    # code drift: recorded base, including a PR head
   plans/12-up-ref-flag.md      # mark the skip-if-present behavior superseded
   plans/index.md               # phase 25 inventory entry
 ```
@@ -207,7 +208,8 @@ to `BaseCommit` would hide exactly the staleness issue #95 is about.
 Do document it. `BaseCommit` still records the exact commit the instance
 booted from; `BaseRef` is the live PR head used for drift. Add a status test
 showing that refreshing the pull ref reports code drift while `BaseCommit`
-retains the start commit.
+retains the start commit, and update `docs/design.md`'s "instance branch
+against main" wording to the recorded base (main, a branch, or a PR head).
 
 ## CLI specification
 
@@ -299,9 +301,10 @@ plax up [--ref <ref>] <name>
 ### CLI / end-to-end tests
 
 - `TestInstance_Up_WithResolvedCommitPinsBranch` (`pkg/instance`) — set
-  `Deps.ResolvedRef` to a ref that then moves and `Deps.ResolvedCommit` to
-  the pre-move SHA; after `Up`, the worktree HEAD equals `ResolvedCommit`,
-  proving the wiring selects `CreateFromCommit` rather than the named ref.
+  `Deps.SourceRef` and `Deps.ResolvedCommit`, with `Deps.ResolvedRef` pointing
+  at a ref that then moves; after `Up`, the worktree HEAD equals
+  `ResolvedCommit`, proving the wiring selects `CreateFromCommit` rather than
+  the named ref.
 
 - `TestEndToEnd_UpWithRefRefreshesPRHead` (`cmd/plax/e2e_test.go`,
   Postgres-gated) — seed a bare origin with `refs/pull/7/head`; `up --ref 7`;
@@ -345,7 +348,8 @@ assertion is preferred because it proves the warning reaches the user.
       never includes git fetch output or a remote URL.
 - [ ] Unit tests pass with the race detector; the configured E2E scenario
       passes; `gofmt`, `go vet`, `golangci-lint`, and `make check` pass.
-- [ ] Guide, manual, plan 12, and the plan index describe the new behavior.
+- [ ] Guide, manual, design doc, plan 12, and the plan index describe the new
+      behavior and the recorded-base code-drift semantics.
 
 ## Dependencies
 

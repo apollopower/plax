@@ -30,7 +30,7 @@ pkg/status/
   status.go          # include the check in LiveHealth
   status_test.go     # health drift after a worktree reset
 pkg/worktree/
-  worktree.go        # unchanged; verify/status call its existing WorktreeHead
+  git.go             # unchanged; verify/status call its existing WorktreeHead
 cmd/plax/
   main.go            # suspended verify note includes process-commit
   guide.md           # drift model and verify battery
@@ -70,6 +70,9 @@ names; values are full 40-hex commit SHAs.
 // HEAD could not be read; no results are produced. Entries with an empty
 // boot commit are ignored. active is the current blueprint process-name set;
 // entries not in active are ignored because that process was removed.
+//
+// If bootCommits is non-empty but does not cover every name in active, the
+// snapshot is incomplete: return no results rather than a partial pass.
 func CheckProcessCommits(currentCommit string, bootCommits map[string]string, active map[string]bool) []CheckResult
 ```
 
@@ -155,11 +158,14 @@ a suspended record is never compared because runtime checks are skipped.
 
 ```text
 RunVerify:
+ 0. If rec.WorktreePath == "": return an error naming the corrupt record
+    ("instance <name> has no worktree path; run down and up") before
+    CheckEnv or CheckDependencyIsolation. Those helpers join the empty path
+    into cwd-relative reads, so process-commit is not the only hazard.
  1. Existing static env and dependency checks.
  2. If rec.State == StateRunning:
     a. Existing TCP probe (when RuntimeChecks) and process liveness.
-    b. If rec.WorktreePath == "" → current = "" (skip this check).
-       Otherwise _, current, err := worktree.WorktreeHead(rec.WorktreePath);
+    b. _, current, err := worktree.WorktreeHead(rec.WorktreePath)
        ⚠ err != nil → pass "" so CheckProcessCommits returns no results.
           A missing worktree is an invariant violation handled by
           attach/exec/doctor; the code dimension is not guaranteed to
@@ -175,16 +181,18 @@ RunVerify:
 ⚠ Empty `ProcessCommits` (old record, no native processes, or a failed boot
 or current HEAD read) produces no results and does not change health. The
 same applies to individual empty values, which are ignored rather than
-treated as drift.
+treated as drift. A non-empty map that does not cover every active process
+is likewise treated as an incomplete snapshot: no partial pass.
 
 ### Comparison in `status`
 
 ```text
 LiveHealth:
+ 0. If rec.WorktreePath == "": Unknown, detail "worktree path missing";
+    do not probe services or run git.
  1. Suspended → Unknown, unchanged.
- 2. If rec.WorktreePath == "" → current = "". Otherwise resolve the worktree
-    HEAD, ignoring the error to "". Never call WorktreeHead with an empty
-    path: it would read git HEAD from the process working directory.
+ 2. _, current, err := worktree.WorktreeHead(rec.WorktreePath);
+    err != nil → current = "".
  3. results := CheckServices(...) + CheckProcesses(...)
     active := process names declared by bp.Processes
     results += CheckProcessCommits(current, rec.ProcessCommits, active)
@@ -255,7 +263,8 @@ No new flags or commands.
 | Process spawn fails | Omit that process from PIDs, PIDStarts, and ProcessCommits → existing rollback |
 | Record predates `ProcessCommits` | Skip the check → no new drift for old instances |
 | No native processes | Skip the check → no result |
-| Worktree path empty during status/verify | Skip the check without running git; the code dimension may still report OK, so treat a missing path as an invariant violation owned by attach/exec/doctor |
+| Worktree path empty during status | Health `unknown`, detail "worktree path missing" → no cwd-relative probes |
+| Worktree path empty during verify | Error before env/dependency checks → exit 1; no cwd-relative reads |
 | Worktree path empty during resume | Reject before port probes, `.env` access, or workloads → clear error; no relative cwd fallback |
 | Worktree HEAD unreadable during status/verify | Skip only this check → other checks still decide health; no process-commit result is fabricated |
 | Worktree reset to another commit | `process-commit` fails naming both short SHAs → status drift, verify non-zero |
@@ -283,6 +292,8 @@ No new flags or commands.
   the boot commit still fails the check, documenting the conservative rule.
 - `TestVerify_ProcessCommits_RemovedProcessIgnored` — a persisted entry whose
   name is absent from the current blueprint process set does not fail.
+- `TestVerify_ProcessCommits_PartialMapSkipped` — a non-empty map missing an
+  active process's entry produces no results, never a partial pass.
 - `TestVerify_ProcessCommits_LegacyRecordSkipped` — nil/empty map → no
   results.
 - `TestVerify_ProcessCommits_EmptyValueIgnored` — an entry holding `""` is
@@ -292,9 +303,9 @@ No new flags or commands.
 - `TestVerify_RunVerify_ProcessCommitDriftIsUnhealthy` — a running record
   with a drifted boot commit marks the instance unhealthy and returns a
   `VerificationError`.
-- `TestVerify_RunVerify_EmptyWorktreePathSkipsProcessCommits` — a running
-  record with a non-empty map but no worktree path produces no
-  `process-commit` result and never runs git in the caller's cwd.
+- `TestVerify_RunVerify_EmptyWorktreePathRejected` — a running record with
+  a non-empty map but no worktree path returns an error before env or
+  dependency checks; no cwd-relative reads.
 - `TestVerify_RunVerify_SuspendedSkipsProcessCommits` — a suspended record
   with a drifted map produces no `process-commit` result.
 
@@ -313,8 +324,8 @@ No new flags or commands.
 
 ### Status (`pkg/status/status_test.go`)
 
-All four cases must set `State: registry.StateRunning`; `initStatusRepo`
-creates suspended records, and `LiveHealth` returns `Unknown` for suspended
+All four cases must set `State: registry.StateRunning`; `reportDeps`
+creates a suspended record, and `LiveHealth` returns `Unknown` for suspended
 instances before any check runs.
 
 - `TestStatus_Health_FlagsStaleProcessCommit` — a running record whose boot
@@ -326,9 +337,9 @@ instances before any check runs.
 - `TestStatus_Health_LegacyRecordNoProcessCommits` — a running record without
   the field plus a live TCP listener/port so the other checks pass → `OK`
   with no `process-commit` result.
-- `TestStatus_Health_EmptyWorktreePathSkipsProcessCommitCheck` — a running
-  record with boot commits but an empty worktree path does not run git in the
-  caller's cwd; health is decided by the remaining checks.
+- `TestStatus_Health_EmptyWorktreePathUnknown` — a running record with boot
+  commits but an empty worktree path reports `Unknown` ("worktree path
+  missing") without running git in the caller's cwd.
 
 ### End-to-end (`cmd/plax/e2e_test.go`, Postgres-gated)
 
@@ -354,9 +365,11 @@ instances before any check runs.
 - [ ] Records written before this change still load and report no process
       drift.
 - [ ] Suspended instances skip the check.
-- [ ] A record with an empty worktree path is rejected by `resume` before any
-      workload starts, and skipped by `status`/`verify` without reading git
-      HEAD from the caller's current directory.
+- [ ] A record with an empty worktree path is rejected by `resume` and
+      `verify` before workloads/env reads, and `status` reports health
+      `unknown` — none of them read cwd-relative paths.
+- [ ] A non-empty `ProcessCommits` map missing an active process's entry is
+      treated as an incomplete snapshot, never a partial pass.
 - [ ] A process removed from the blueprint is not reported stale; its stale
       map entry is ignored until the next resume clears it.
 - [ ] A normal forward commit also reports process-commit drift, and that
