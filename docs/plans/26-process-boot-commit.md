@@ -1,0 +1,279 @@
+# Plan 26 — Process boot-commit drift detection
+
+## Objective
+
+Record the worktree commit each native blueprint process booted from, then
+flag processes whose boot commit differs from the worktree's current HEAD in
+`plax status` and `plax verify` (issue
+[#96](https://github.com/apollopower/plax/issues/96)).
+
+**Out of scope:** no process restart command. The issue's optional
+`plax checkout` one-step worktree/migrate/restart flow is separate lifecycle
+work and needs its own plan. Detection here is read-only and leaves the
+existing suspend/resume remediation intact.
+
+## Package layout
+
+```text
+pkg/registry/
+  registry.go        # InstanceRecord.ProcessCommits (optional, backward compatible)
+  registry_test.go   # old-record load and new-field round trip
+pkg/instance/
+  up.go              # record the worktree HEAD before spawning processes
+  up_test.go         # boot commits recorded for every started process
+  resume.go          # refresh boot commits on restart
+  suspend_test.go    # resume replaces stale boot commits
+pkg/verify/
+  verify.go          # CheckProcessCommits check
+  verify_test.go     # healthy, drifted, legacy, and unknown-head cases
+pkg/status/
+  status.go          # include the check in LiveHealth
+  status_test.go     # health drift after a worktree reset
+cmd/plax/guide.md    # drift model and verify battery
+docs/manual.md       # drift model and verify battery
+docs/plans/index.md  # phase 26 inventory entry
+```
+
+The registry owns the persisted snapshot. `up`/`resume` own writing it.
+`verify` owns the comparison and check result. `status` reuses the same check
+through its existing live-health path, so `status`, `ls`, and `verify` agree.
+
+## Type specifications
+
+### `pkg/registry`
+
+```go
+type InstanceRecord struct {
+    // ... existing fields ...
+
+    // ProcessCommits records the worktree HEAD each native process booted
+    // from, keyed by blueprint process name. Missing or empty on records
+    // written before this field existed.
+    ProcessCommits map[string]string `json:"process_commits,omitempty"`
+}
+```
+
+No registry version bump: `omitempty` makes old records load unchanged, and a
+missing map means "detection unavailable", never "healthy". Keys are process
+names; values are full 40-hex SHAs.
+
+### `pkg/verify`
+
+```go
+// CheckProcessCommits compares each process's recorded boot commit with the
+// worktree's current commit. currentCommit == "" means the worktree HEAD
+// could not be read; no results are produced in that case.
+func CheckProcessCommits(currentCommit string, bootCommits map[string]string) []CheckResult
+```
+
+The check name is `process-commit`. A drifted process gets:
+
+```text
+process <name> started at <short boot sha> but worktree is at <short current sha> — suspend and resume to restart
+```
+
+A clean set gets one pass result:
+
+```text
+all <N> process(es) booted from the current worktree HEAD
+```
+
+Both callers resolve HEAD themselves with the existing
+`worktree.WorktreeHead(rec.WorktreePath)` and skip the check when it errors;
+`verify` therefore gains no dependency on the worktree package.
+
+## Algorithms
+
+### Recording boot commits in `up`
+
+```text
+1. After the worktree exists and before any process spawns:
+   _, bootCommit, err := worktree.WorktreeHead(worktreePath)
+   ⚠ On error, warn to stderr and leave bootCommit empty. Detection is
+     unavailable, but provisioning still succeeds.
+2. Spawn processes exactly as today.
+3. For each process that spawned successfully, set
+   processCommits[proc.Name] = bootCommit.
+4. Persist ProcessCommits alongside PIDs and PIDStarts in the registry
+   record.
+```
+
+⚠ The commit is read once, before spawning. Reading it per process adds N
+`git rev-parse` calls and can record different commits if the worktree moves
+mid-`up`; one pre-spawn snapshot is the honest description of the boot.
+
+⚠ Failed spawns are omitted from `ProcessCommits`, matching `PIDs`.
+Rollback needs no new cleanup: the record is written only after the settle
+check passes.
+
+### Recording boot commits in `resume`
+
+```text
+1. After the suspended instance passes port/container/env checks:
+   resolve the worktree HEAD once, with the same warn-and-continue rule.
+2. Restart containers and spawn processes.
+3. Rebuild processCommits from the current HEAD and replace the stored map,
+   alongside PIDs/PIDStarts, before saving the running record.
+```
+
+⚠ Suspend does not clear `ProcessCommits`. The map is replaced on resume, and
+a suspended record is never compared because runtime checks are skipped.
+
+### Comparison in `verify`
+
+```text
+RunVerify:
+ 1. Existing static env and dependency checks.
+ 2. If rec.State == StateRunning:
+    a. Existing TCP probe (when RuntimeChecks) and process liveness.
+    b. _, current, err := worktree.WorktreeHead(rec.WorktreePath)
+       ⚠ err != nil → pass "" so CheckProcessCommits returns no results.
+          A missing worktree already surfaces in the code dimension; do not
+          manufacture a second unhealthy reason.
+    c. append CheckProcessCommits(current, rec.ProcessCommits).
+ 3. Existing database checks and health save.
+```
+
+⚠ Empty `ProcessCommits` (old record, no native processes) produces no
+results and does not change health.
+
+### Comparison in `status`
+
+```text
+LiveHealth:
+ 1. Suspended → Unknown, unchanged.
+ 2. Resolve the worktree HEAD, ignoring the error to "".
+ 3. results := CheckServices(...) + CheckProcesses(...)
+    results += CheckProcessCommits(current, rec.ProcessCommits)
+ 4. Any failed result → Drift; the detail joins the failures, so the stale
+    process message appears verbatim in `plax status` and drives `plax ls`
+    to unhealthy.
+```
+
+`status` remains read-only: it performs `git rev-parse` but never writes the
+registry.
+
+### Health after remediation
+
+Suspend + resume writes the current HEAD into every process entry and
+restarts the workloads, so both `status` and `verify` clear on the next call.
+A `git reset` to the same commit, or a `git checkout` of another branch at
+the same commit, is not drift because the code is identical.
+
+⚠ The check compares commits, not working-tree contents. Uncommitted edits
+are not detected; the issue is about moved commits, and dirty-tree detection
+would require content hashing beyond this plan.
+
+⚠ Containers are not tracked. They run images and never execute the
+worktree, so a worktree commit change cannot make them stale.
+
+## CLI specification
+
+No new flags or commands.
+
+- `plax status <name>`: the `health` dimension is `drift` with the stale
+  process detail; exit code stays 0 (status is a report).
+- `plax ls`: the affected instance shows `unhealthy`.
+- `plax verify <name>`: a failed `process-commit` check makes verification
+  fail and exits 1, like any other check. `--json` exposes
+  `"check": "process-commit"`.
+- `plax up`/`plax resume`: unchanged output; the record gains the optional
+  field.
+- `plax down`, `plax exec`, and `plax attach`: unchanged.
+
+## Error handling
+
+| Failure mode | Expected behavior |
+|---|---|
+| Worktree HEAD unreadable during `up`/`resume` | Warn → spawn anyway with no boot commits; no false healthy claim |
+| Process spawn fails | Omit that process from PIDs, PIDStarts, and ProcessCommits → existing rollback |
+| Record predates `ProcessCommits` | Skip the check → no new drift for old instances |
+| No native processes | Skip the check → no result |
+| Worktree HEAD unreadable during status/verify | Skip the check → other dimensions report the missing worktree |
+| Worktree reset to another commit | `process-commit` fails naming both short SHAs → status drift, verify non-zero |
+| Worktree reset back to the boot commit | Check passes → no drift |
+| Suspend + resume | Boot commits replaced with the current HEAD → warning clears |
+| Suspended instance | Runtime checks, including this one, are skipped |
+| Process died | Liveness fails; the commit check may also fail → liveness remains the authoritative signal |
+| Uncommitted worktree edits | Not detected → documented limitation |
+
+## Tests
+
+### Registry (`pkg/registry/registry_test.go`)
+
+- `TestRegistry_ProcessCommitsRoundTrip` — save/load preserves the map.
+- `TestRegistry_OldRecordWithoutProcessCommitsLoads` — a version-1 record
+  without the field loads with a nil map and saves unchanged.
+
+### Verification (`pkg/verify/verify_test.go`)
+
+- `TestVerify_ProcessCommits_Healthy` — every recorded commit equals the
+  current commit → one passing `process-commit` result.
+- `TestVerify_ProcessCommits_Drifted` — one process has a different commit →
+  a failing result naming the process and both short SHAs.
+- `TestVerify_ProcessCommits_LegacyRecordSkipped` — nil/empty map → no
+  results.
+- `TestVerify_ProcessCommits_UnknownHeadSkipped` — empty current commit → no
+  results.
+- `TestVerify_RunVerify_ProcessCommitDriftIsUnhealthy` — a running record
+  with a drifted boot commit marks the instance unhealthy and returns a
+  `VerificationError`.
+- `TestVerify_RunVerify_SuspendedSkipsProcessCommits` — a suspended record
+  with a drifted map produces no `process-commit` result.
+
+### Lifecycle (`pkg/instance/up_test.go`, `pkg/instance/suspend_test.go`)
+
+- `TestInstance_Up_RecordsProcessCommits` — each started process's entry
+  equals the worktree HEAD captured before spawn.
+- `TestInstance_Resume_ReplacesProcessCommits` — reset the worktree, resume,
+  and confirm every entry is the new HEAD.
+
+### Status (`pkg/status/status_test.go`)
+
+- `TestStatus_Health_FlagsStaleProcessCommit` — using `initStatusRepo`, build
+  a record whose boot commit is the parent commit, reset the worktree to a
+  new commit, and assert `Health.Level == Drift` with the stale detail.
+- `TestStatus_Health_ProcessCommitCurrent` — a matching commit stays `OK`.
+- `TestStatus_Health_LegacyRecordNoProcessCommits` — a record without the
+  field stays `OK` when other live checks pass.
+
+### End-to-end (`cmd/plax/e2e_test.go`, Postgres-gated)
+
+- `TestEndToEnd_StatusFlagsStaleProcessCommit` — `up` an instance with a
+  long-running process; `git reset --hard <other commit>` inside its
+  worktree; `status` reports health drift with both SHAs; `verify` exits 1
+  with `process-commit`; `suspend` + `resume`; `verify` exits 0.
+
+## Acceptance criteria
+
+- [ ] `plax up` records the pre-spawn worktree HEAD for every successfully
+      started native process.
+- [ ] `plax resume` replaces the boot commits with the current worktree HEAD.
+- [ ] After `git reset --hard <other-sha>`, `plax status` reports the health
+      dimension as drift naming the boot and current SHAs, and `plax ls`
+      shows the instance unhealthy.
+- [ ] In the same state, `plax verify` reports a failed `process-commit`
+      check and exits non-zero.
+- [ ] After `plax suspend` + `plax resume`, the warning clears and `verify`
+      exits 0.
+- [ ] An instance whose HEAD has not moved reports no drift.
+- [ ] Records written before this change still load and report no process
+      drift.
+- [ ] Suspended instances skip the check.
+- [ ] Registry, verify, lifecycle, status, and configured E2E tests pass with
+      the race detector; `gofmt`, `go vet`, `golangci-lint`, and `make check`
+      pass.
+- [ ] Guide, manual, and plan index document the new check and the
+      commit-only (not working-tree) limitation.
+
+## Dependencies
+
+No new external modules.
+
+- Standard library: `sort` and `strings` for deterministic check ordering and
+  short-SHA rendering, plus the existing `fmt`.
+- Existing internal packages: `pkg/registry` for the persisted field,
+  `pkg/instance` for recording, `pkg/verify` for the comparison, `pkg/status`
+  for live health, and `pkg/worktree` for `WorktreeHead`.
+- No process-manager, filesystem-watcher, or content-hashing dependency is
+  introduced.
