@@ -61,9 +61,10 @@ type RefResolution struct {
 }
 
 // ResolveRef resolves a user-supplied ref string. PR numbers always attempt
-// a forced fetch of refs/pull/<N>/head; if that fetch fails and a local ref
-// exists, the local resolution is returned with Warning set.
-func ResolveRef(repoRoot, ref string) (RefResolution, error)
+// a forced fetch of refs/pull/<N>/head; if that fetch fails for a non-
+// cancellation reason and a local ref exists, the local resolution is
+// returned with Warning set. A canceled context aborts without fallback.
+func ResolveRef(ctx context.Context, repoRoot, ref string) (RefResolution, error)
 ```
 
 `RefResolution` is internal API only; it has no JSON tags and is not
@@ -104,20 +105,24 @@ ResolveRef(repoRoot, ref) -> (RefResolution, error)
    d. anything else → non-PR path below.
 3. PR path:
    a. fetchRef := "refs/pull/" + N + "/head".
-   b. Run:
+   b. Run with exec.CommandContext:
         git fetch origin +refs/pull/N/head:refs/pull/N/head
       ⚠ The leading "+" is required. A force-pushed PR head must replace
         the local ref; a plain fetch refuses a non-fast-forward update.
+      ⚠ Cancellation is not an offline fallback. If ctx is done, return the
+        context error and do not touch the local ref. runUp derives this
+        context from SIGINT/SIGTERM, so falling back would continue an `up`
+        the user aborted.
    c. Fetch succeeded: peel fetchRef to a full commit and return
       {Ref: fetchRef, Commit: commit, Warning: ""}.
-   d. Fetch failed and RefExists(fetchRef):
-      peel the local ref and return
+   d. Fetch failed and RefExists(fetchRef): peel the local ref and return
       {Ref: fetchRef, Commit: localCommit,
        Warning: "could not refresh PR #N from origin; using local
                  refs/pull/N/head at <short sha>"}.
       ⚠ Do not interpolate git's fetch output here: it can contain the
         remote URL or embedded credentials. The warning is a fixed,
-        sanitized sentence; the existing fatal fetch error is unchanged.
+        sanitized sentence; the fatal fetch error in step e uses the same
+        sanitized style.
    e. Fetch failed and no local ref: return "cannot fetch PR #N — check that
       'origin' is configured and reachable and that a PR with that number
       exists" with no git output appended. The message keeps a fixed,
@@ -153,8 +158,10 @@ fetch output: remote diagnostics can carry a URL with credentials.
 
 ```text
 runUp:
- 1. res, err := worktree.ResolveRef(root, cmd.Ref)
- 2. err != nil → return before buildDeps or any side effect.
+ 1. res, err := worktree.ResolveRef(ctx, root, cmd.Ref)
+    ⚠ ctx is the signal-aware context already created by runUp.
+ 2. err != nil → return before buildDeps or any side effect. A canceled
+    context returns here; it never falls back to a stale local ref.
  3. res.Warning != "" → print "warning: <Warning>" to stderr.
  4. deps.ResolvedRef = res.Ref
     deps.ResolvedCommit = res.Commit
@@ -238,6 +245,7 @@ plax up [--ref <ref>] <name>
 | Explicit non-pull `refs/...` | Verified and peeled locally as today → no network access |
 | Local ref is current | Fetch updates it in place → same SHA, no warning |
 | User is offline with a local ref | Warning plus the SHA used → provisioning continues |
+| SIGINT/SIGTERM during the fetch | Return the context error → no fallback, no side effects |
 | Offline with no local ref | Error → no branch, worktree, or registry record created |
 
 ## Tests
@@ -255,6 +263,9 @@ plax up [--ref <ref>] <name>
 - `TestWorktree_ResolveRefPRFetchErrorHidesCredentials` — an origin URL with
   embedded credentials produces the fixed "cannot fetch PR #N" error; the
   token/URL never appears in the message.
+- `TestWorktree_ResolveRefPRFetchCancellationNoFallback` — cancel the context
+  during the fetch; the call returns the context error and does not reuse a
+  local pull ref.
 - `TestWorktree_ResolveRefExplicitPullRefRefetches` — `refs/pull/7/head`
   input follows the PR refresh path.
 - `TestWorktree_ResolveRefExplicitPullMergeNotRefreshed` —
@@ -316,6 +327,8 @@ assertion is preferred because it proves the warning reaches the user.
 - [ ] With no local ref and an unreachable `origin`, `up --ref N` fails
       before any side effect, and the error contains no remote URL or
       credentials.
+- [ ] SIGINT/SIGTERM during the PR fetch aborts with the context error; it
+      never falls back to a stale local ref.
 - [ ] Explicit `refs/pull/N/head` refreshes; other explicit `refs/...`
       inputs remain local-only.
 - [ ] `status` continues to measure code drift against the live PR head
@@ -338,9 +351,10 @@ assertion is preferred because it proves the warning reaches the user.
 
 No new external modules.
 
-- Standard library: `os/exec` (fetch and rev-parse), `strconv` (PR parsing,
-  already imported), `strings` (prefix/trim handling), and `regexp` if the
-  explicit pull-ref matcher is implemented as a pattern.
+- Standard library: `context` (cancellation-aware fetch), `os/exec`
+  (fetch and rev-parse), `strconv` (PR parsing, already imported), `strings`
+  (prefix/trim handling), and `regexp` if the explicit pull-ref matcher is
+  implemented as a pattern.
 - Existing internal packages: `pkg/worktree`, `pkg/instance`, `pkg/status`,
   and the existing `github.com/alecthomas/kong` CLI structs.
 - No `gh` dependency: `git fetch origin +refs/pull/N/head:...` works with

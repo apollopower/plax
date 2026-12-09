@@ -65,11 +65,12 @@ names; values are full 40-hex commit SHAs.
 ### `pkg/verify`
 
 ```go
-// CheckProcessCommits compares each process's recorded boot commit with the
-// worktree's current commit. currentCommit == "" means the worktree HEAD
-// could not be read; no results are produced in that case. Entries with an
-// empty boot commit are ignored rather than reported as drift.
-func CheckProcessCommits(currentCommit string, bootCommits map[string]string) []CheckResult
+// CheckProcessCommits compares each active process's recorded boot commit
+// with the worktree's current commit. currentCommit == "" means the worktree
+// HEAD could not be read; no results are produced. Entries with an empty
+// boot commit are ignored. active is the current blueprint process-name set;
+// entries not in active are ignored because that process was removed.
+func CheckProcessCommits(currentCommit string, bootCommits map[string]string, active map[string]bool) []CheckResult
 ```
 
 The check name is `process-commit`. A drifted process gets:
@@ -88,9 +89,11 @@ Both callers resolve HEAD themselves with the existing
 `worktree.WorktreeHead(rec.WorktreePath)` and skip the check when it errors.
 They must also skip when `rec.WorktreePath` is empty: `WorktreeHead("")` does
 not error, because `exec.Cmd.Dir == ""` runs git in the process's current
-directory — the repo root or an unrelated repository. `verify` imports
-`pkg/worktree`; that is safe because `worktree` imports no internal packages,
-so there is no cycle.
+directory — the repo root or an unrelated repository. Each caller also
+passes the current blueprint process-name set as `active`, so a process
+removed from the blueprint is not reported stale until the next `resume`
+clears it. `verify` imports `pkg/worktree`; that is safe because `worktree`
+imports no internal packages, so there is no cycle.
 
 ## Algorithms
 
@@ -162,7 +165,10 @@ RunVerify:
           attach/exec/doctor; the code dimension is not guaranteed to
           surface it (it can fall back to the recorded branch and still
           report OK). Do not claim otherwise.
-    c. append CheckProcessCommits(current, rec.ProcessCommits).
+    c. active := process names declared by deps.Blueprint.Processes;
+       append CheckProcessCommits(current, rec.ProcessCommits, active).
+       ⚠ Entries for a process removed from the blueprint are ignored here,
+         even if the persisted map still contains them until resume.
  3. Existing database checks and health save.
 ```
 
@@ -180,7 +186,8 @@ LiveHealth:
     HEAD, ignoring the error to "". Never call WorktreeHead with an empty
     path: it would read git HEAD from the process working directory.
  3. results := CheckServices(...) + CheckProcesses(...)
-    results += CheckProcessCommits(current, rec.ProcessCommits)
+    active := process names declared by bp.Processes
+    results += CheckProcessCommits(current, rec.ProcessCommits, active)
  4. Any failed result → Drift; the detail joins the failures, so the stale
     process message appears verbatim in `plax status` and drives `plax ls`
     to unhealthy.
@@ -244,7 +251,7 @@ No new flags or commands.
 
 | Failure mode | Expected behavior |
 |---|---|
-| Worktree HEAD unreadable during `up`/`resume` | Warn → spawn anyway with no boot commits; detection is unavailable, not silently healthy |
+| Worktree HEAD unreadable during `up`/`resume` | Warn → spawn anyway with no boot commits; later checks cannot detect the absence |
 | Process spawn fails | Omit that process from PIDs, PIDStarts, and ProcessCommits → existing rollback |
 | Record predates `ProcessCommits` | Skip the check → no new drift for old instances |
 | No native processes | Skip the check → no result |
@@ -274,6 +281,8 @@ No new flags or commands.
   a failing result naming the process and both short SHAs.
 - `TestVerify_ProcessCommits_ForwardCommitDrifts` — a commit made on top of
   the boot commit still fails the check, documenting the conservative rule.
+- `TestVerify_ProcessCommits_RemovedProcessIgnored` — a persisted entry whose
+  name is absent from the current blueprint process set does not fail.
 - `TestVerify_ProcessCommits_LegacyRecordSkipped` — nil/empty map → no
   results.
 - `TestVerify_ProcessCommits_EmptyValueIgnored` — an entry holding `""` is
@@ -348,6 +357,8 @@ instances before any check runs.
 - [ ] A record with an empty worktree path is rejected by `resume` before any
       workload starts, and skipped by `status`/`verify` without reading git
       HEAD from the caller's current directory.
+- [ ] A process removed from the blueprint is not reported stale; its stale
+      map entry is ignored until the next resume clears it.
 - [ ] A normal forward commit also reports process-commit drift, and that
       consequence is documented and tested.
 - [ ] Registry, verify, lifecycle, status, and configured E2E tests pass with
