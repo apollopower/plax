@@ -121,7 +121,9 @@ check passes.
 
 ```text
 1. After the suspended instance passes port/container/env checks:
-   resolve the worktree HEAD once, with the same warn-and-continue rule.
+   if rec.WorktreePath == "": warn and skip the commit lookup; do not call
+   WorktreeHead with an empty path. Otherwise resolve the worktree HEAD once,
+   with the same warn-and-continue rule.
 2. Restart containers and spawn processes.
 3. Rebuild processCommits from the current HEAD and replace the stored map,
    alongside PIDs/PIDStarts, before saving the running record.
@@ -129,6 +131,11 @@ check passes.
      empty rather than storing `""`. Replacing the map always drops entries
      for processes that no longer exist.
 ```
+
+⚠ `resume` starts from a registry record whose worktree path may be empty.
+The existing resume path will fail when it tries to use that path, but the
+boot-commit lookup must not run first and silently record git HEAD from the
+caller's current directory.
 
 ⚠ Suspend does not clear `ProcessCommits`. The map is replaced on resume, and
 a suspended record is never compared because runtime checks are skipped.
@@ -143,8 +150,10 @@ RunVerify:
     b. If rec.WorktreePath == "" → current = "" (skip this check).
        Otherwise _, current, err := worktree.WorktreeHead(rec.WorktreePath);
        ⚠ err != nil → pass "" so CheckProcessCommits returns no results.
-          A missing worktree already surfaces in the code dimension; do not
-          manufacture a second unhealthy reason.
+          A missing worktree is an invariant violation handled by
+          attach/exec/doctor; the code dimension is not guaranteed to
+          surface it (it can fall back to the recorded branch and still
+          report OK). Do not claim otherwise.
     c. append CheckProcessCommits(current, rec.ProcessCommits).
  3. Existing database checks and health save.
 ```
@@ -208,7 +217,8 @@ No new flags or commands.
 | Process spawn fails | Omit that process from PIDs, PIDStarts, and ProcessCommits → existing rollback |
 | Record predates `ProcessCommits` | Skip the check → no new drift for old instances |
 | No native processes | Skip the check → no result |
-| Worktree path empty during status/verify | Skip the check without running git → other dimensions report the missing worktree |
+| Worktree path empty during status/verify | Skip the check without running git; the code dimension may still report OK, so treat a missing path as an invariant violation owned by attach/exec/doctor |
+| Worktree path empty during resume | Warn, skip the commit lookup, then follow the existing resume failure path; never record a fabricated commit |
 | Worktree HEAD unreadable during status/verify | Skip only this check → other checks still decide health; no process-commit result is fabricated |
 | Worktree reset to another commit | `process-commit` fails naming both short SHAs → status drift, verify non-zero |
 | Worktree reset back to the boot commit | Check passes → no drift |
@@ -252,6 +262,9 @@ No new flags or commands.
   equals the worktree HEAD captured before spawn.
 - `TestInstance_Resume_ReplacesProcessCommits` — reset the worktree, resume,
   and confirm every entry is the new HEAD.
+- `TestInstance_Resume_EmptyWorktreePathSkipsCommitLookup` — a record with
+  no worktree path never resolves git HEAD and never records an unrelated
+  commit; the existing resume failure path still applies.
 
 ### Status (`pkg/status/status_test.go`)
 
@@ -295,8 +308,9 @@ instances before any check runs.
 - [ ] Records written before this change still load and report no process
       drift.
 - [ ] Suspended instances skip the check.
-- [ ] A record with an empty worktree path skips the check without reading
-      git HEAD from the caller's current directory.
+- [ ] A record with an empty worktree path skips the check (and resume skips
+      the boot-commit lookup) without reading git HEAD from the caller's
+      current directory.
 - [ ] Registry, verify, lifecycle, status, and configured E2E tests pass with
       the race detector; `gofmt`, `go vet`, `golangci-lint`, and `make check`
       pass.

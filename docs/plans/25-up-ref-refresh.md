@@ -98,7 +98,9 @@ ResolveRef(repoRoot, ref) -> (RefResolution, error)
    a. bare integer or "pr/<integer>" → PR number N.
    b. explicit "refs/pull/<integer>/head" → also PR number N. A pull head is
       mutable, so an explicit form gets the same refresh as a bare number.
-   c. "pr/<non-integer>" or a malformed pull ref → error, unchanged wording.
+   c. "pr/<non-integer>" → error, unchanged wording. Any other `refs/...`
+      value, including `refs/pull/7/merge` or a malformed pull ref, is not
+      a PR head and follows the explicit ref path.
    d. anything else → non-PR path below.
 3. PR path:
    a. fetchRef := "refs/pull/" + N + "/head".
@@ -116,11 +118,14 @@ ResolveRef(repoRoot, ref) -> (RefResolution, error)
       ⚠ Do not interpolate git's fetch output here: it can contain the
         remote URL or embedded credentials. The warning is a fixed,
         sanitized sentence; the existing fatal fetch error is unchanged.
-   e. Fetch failed and no local ref: return the existing
-      "cannot fetch PR #N — does the remote have a PR with that number?"
-      error. No partial resolution.
-4. Explicit "refs/..." that is not a pull head: verify as today, then peel
-   the selected ref to a full commit.
+   e. Fetch failed and no local ref: return "cannot fetch PR #N — does the
+      remote have a PR with that number?" with no git output appended. The
+      existing message is kept; its interpolated fetch output is removed
+      because it can contain the remote URL or embedded credentials.
+4. Explicit "refs/..." that is not exactly `refs/pull/<digits>/head`:
+   verify as today, then peel the selected ref to a full commit. This is
+   local-only: `refs/pull/7/merge` and malformed pull refs keep their
+   existing verified-as-is behavior and are not refreshed.
 5. Branch, tag, or commit SHA: use the existing local-then-origin/ rule,
    then peel the selected ref to a full commit.
    ⚠ Peel with `<ref>^{commit}`. Plain `git rev-parse <tag>` returns the
@@ -187,7 +192,7 @@ PR advances, even if this instance did nothing.
 
 Keep that behavior: the code dimension answers "is this instance behind its
 base?", and the base for a PR instance is the PR's current head. Pinning it
-to `BaseCommit` would hide exactly the staleness issue 96 is about.
+to `BaseCommit` would hide exactly the staleness issue #95 is about.
 
 Do document it. `BaseCommit` still records the exact commit the instance
 booted from; `BaseRef` is the live PR head used for drift. Add a status test
@@ -217,9 +222,10 @@ plax up [--ref <ref>] <name>
 | Failure mode | Expected behavior |
 |---|---|
 | PR ref fetch fails, local ref exists | Fixed warning with local SHA → proceed; no fetch output, no credential leak, no silent stale boot |
-| PR ref fetch fails, no local ref | Existing "cannot fetch PR #N" error → exit 1 before side effects |
+| PR ref fetch fails, no local ref | "cannot fetch PR #N" error with no git output → exit 1 before side effects; no credential leak |
 | `origin` remote missing | Same fallback/error split as any fetch failure |
 | PR number is not an integer | Existing `--ref` parse error → exit 1 |
+| Explicit `refs/pull/N/merge` or malformed pull ref | Treated as an explicit ref → verified locally, never refreshed |
 | Fetch succeeds, ref is not resolvable | Error → exit 1; never reuse the pre-fetch value |
 | Revision is not a commit (tag at a tree) | `ResolveRef` error → exit 1 before branch creation |
 | PR ref is refreshed by another instance | `status` code drift tracks the refreshed pull head → reports behind; `BaseCommit` keeps the booted SHA |
@@ -243,8 +249,13 @@ plax up [--ref <ref>] <name>
   it, and no error.
 - `TestWorktree_ResolveRefPRFetchFailureWithoutLocal` — unreachable origin,
   no local ref; returns an error and no resolution.
+- `TestWorktree_ResolveRefPRFetchErrorHidesCredentials` — an origin URL with
+  embedded credentials produces the fixed "cannot fetch PR #N" error; the
+  token/URL never appears in the message.
 - `TestWorktree_ResolveRefExplicitPullRefRefetches` — `refs/pull/7/head`
   input follows the PR refresh path.
+- `TestWorktree_ResolveRefExplicitPullMergeNotRefreshed` —
+  `refs/pull/7/merge` is verified locally as an explicit ref, not refreshed.
 - `TestWorktree_ResolveRefExplicitNonPullRefNotFetched` — `refs/heads/main`
   is verified locally, not fetched.
 - `TestWorktree_ResolveRefReturnsCommitForBranchTagSHA` — branch, annotated
@@ -294,7 +305,8 @@ assertion is preferred because it proves the warning reaches the user.
 - [ ] With a local ref and an unreachable `origin`, `up --ref N` proceeds and
       warns with the SHA it used.
 - [ ] With no local ref and an unreachable `origin`, `up --ref N` fails
-      before any side effect.
+      before any side effect, and the error contains no remote URL or
+      credentials.
 - [ ] Explicit `refs/pull/N/head` refreshes; other explicit `refs/...`
       inputs remain local-only.
 - [ ] `status` continues to measure code drift against the live PR head

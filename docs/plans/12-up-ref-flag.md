@@ -163,6 +163,11 @@ func Create(repoRoot, name, sourceRef string) (string, error) {
 
 ### Up changes
 
+> **Historical:** the snippets below show the original implementation. Plan
+> 25 replaces the `ResolveRef` string result with `RefResolution`, adds
+> `Deps.ResolvedCommit`, and creates the branch from that commit. Treat the
+> code below as a record, not the current contract.
+
 In `runUp` (`cmd/plax/main.go`, line 385):
 
 ```go
@@ -252,6 +257,9 @@ plax up r3861                  # same as today
 ## Tests
 
 ### Unit tests
+
+> **Historical:** these names and signatures predate Plan 25. The current
+> result type and test list live in `25-up-ref-refresh.md`.
 
 **`pkg/worktree/worktree_test.go`:**
 
