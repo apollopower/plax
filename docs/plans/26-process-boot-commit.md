@@ -9,8 +9,10 @@ flag processes whose boot commit differs from the worktree's current HEAD in
 
 **Out of scope:** no process restart command. The issue's optional
 `plax checkout` one-step worktree/migrate/restart flow is separate lifecycle
-work and needs its own plan. Detection here is read-only and leaves the
-existing suspend/resume remediation intact.
+work and needs its own plan. Empty or missing worktree paths in `resume`,
+`verify`, and `status` are a pre-existing record-integrity problem tracked in
+[#98](https://github.com/apollopower/plax/issues/98); this plan only avoids
+introducing a new cwd-relative git read in its own check.
 
 **Deliberate trade-off:** any HEAD movement counts, including a normal
 `git commit`; the running process did not start from the current commit.
@@ -27,10 +29,10 @@ pkg/instance/
   up.go              # record the worktree HEAD before spawning processes
   up_test.go         # boot commits recorded for every started process
   resume.go          # refresh boot commits on restart
-  suspend_test.go    # resume replaces stale boot commits
+  suspend_test.go    # resume replaces or clears stale boot commits
 pkg/verify/
   verify.go          # CheckProcessCommits check
-  verify_test.go     # healthy, drifted, legacy, and unknown-head cases
+  verify_test.go     # healthy, drifted, legacy, partial, and unknown-head cases
 pkg/status/
   status.go          # include the check in LiveHealth
   status_test.go     # health drift after a worktree reset
@@ -95,15 +97,9 @@ all <N> process(es) booted from the current worktree HEAD
 ```
 
 Both callers resolve HEAD themselves with the existing
-`worktree.WorktreeHead(rec.WorktreePath)` and skip the check when it errors.
-They must also skip when `rec.WorktreePath` is empty: `WorktreeHead("")`
-does not reliably error, because `exec.Cmd.Dir == ""` runs git in the
-process's current directory — it can silently read the repo root or an
-unrelated repository, and may fail outside any repo. Each caller also
-passes the current blueprint process-name set as `active`, so a process
-removed from the blueprint is not reported stale until the next `resume`
-clears it. `verify` imports `pkg/worktree`; that is safe because `worktree`
-imports no internal packages, so there is no cycle.
+`worktree.WorktreeHead(rec.WorktreePath)` and skip the check when the path is
+empty or the lookup errors. `verify` imports `pkg/worktree`; that is safe
+because `worktree` imports no internal packages, so there is no cycle.
 
 ## Algorithms
 
@@ -135,14 +131,12 @@ check passes.
 ### Recording boot commits in `resume`
 
 ```text
-1. Before port probes, .env access, or workloads: reject
-   rec.WorktreePath == "" with a clear "record has no worktree path; run
-   down and up" error. Never join "" into a relative .env path or process
-   workdir.
-2. After the suspended instance passes port/container/env checks: resolve
-   the worktree HEAD once, with the warn-and-continue rule.
-3. Restart containers and spawn processes.
-4. Set processCommits := nil before the process block, then repopulate it
+1. After the suspended instance passes its existing port/container/env
+   checks: if rec.WorktreePath == "", skip the commit lookup (do not call
+   WorktreeHead with an empty path). Otherwise resolve the worktree HEAD
+   once, with the same warn-and-continue rule.
+2. Restart containers and spawn processes.
+3. Set processCommits := nil before the process block, then repopulate it
    for every started process. Replacing the stored map unconditionally
    drops entries for processes that no longer exist; a blueprint edit that
    removes all native processes clears the field instead of leaving stale
@@ -151,33 +145,22 @@ check passes.
      empty rather than storing `""`.
 ```
 
-⚠ The empty-path guard must run before any workload starts. `resume.go`
-builds `filepath.Join(rec.WorktreePath, ".env")` and
-`filepath.Join(rec.WorktreePath, proc.Workdir)`, and `process.Spawn` accepts
-an empty or relative `Dir`; an empty record path can therefore launch a
-process in the caller's current directory instead of failing. Do not rely on
-a later error.
-
-⚠ Suspend does not clear `ProcessCommits`. The map is replaced on resume, and
-a suspended record is never compared because runtime checks are skipped.
+⚠ An empty `WorktreePath` can make resume derive `.env` and process
+directories from the caller's cwd. That is a pre-existing bug tracked in
+[#98](https://github.com/apollopower/plax/issues/98); this plan only avoids a
+new git read and does not claim to fix resume's path handling.
 
 ### Comparison in `verify`
 
 ```text
 RunVerify:
- 0. If rec.WorktreePath == "": return an error naming the corrupt record
-    ("instance <name> has no worktree path; run down and up") before
-    CheckEnv or CheckDependencyIsolation. Those helpers join the empty path
-    into cwd-relative reads, so process-commit is not the only hazard.
  1. Existing static env and dependency checks.
  2. If rec.State == StateRunning:
     a. Existing TCP probe (when RuntimeChecks) and process liveness.
-    b. _, current, err := worktree.WorktreeHead(rec.WorktreePath)
-       ⚠ err != nil → pass "" so CheckProcessCommits returns no results.
-          A missing worktree is an invariant violation handled by
-          attach/exec/doctor; the code dimension is not guaranteed to
-          surface it (it can fall back to the recorded branch and still
-          report OK). Do not claim otherwise.
+    b. If rec.WorktreePath == "" → skip the process-commit check and do not
+       run git. Otherwise resolve HEAD with worktree.WorktreeHead.
+       ⚠ err != nil → also skip this check; do not manufacture a second
+         unhealthy reason. The missing path itself is [#98].
     c. active := process names declared by deps.Blueprint.Processes;
        if len(active) == 0 → no results (never "all 0 processes").
        append CheckProcessCommits(current, rec.ProcessCommits, active).
@@ -199,11 +182,9 @@ is likewise treated as an incomplete snapshot: no partial pass.
 
 ```text
 LiveHealth:
- 0. If rec.WorktreePath == "": Unknown, detail "worktree path missing";
-    do not probe services or run git.
  1. Suspended → Unknown, unchanged.
- 2. _, current, err := worktree.WorktreeHead(rec.WorktreePath);
-    err != nil → current = "".
+ 2. If rec.WorktreePath == "" → skip the process-commit check; do not call
+    WorktreeHead with an empty path. Otherwise resolve HEAD; on error, skip.
  3. results := CheckServices(...) + CheckProcesses(...)
     active := process names declared by bp.Processes
     if len(active) == 0 → no process-commit result
@@ -218,10 +199,10 @@ registry.
 
 ### Any HEAD movement counts
 
-A normal `git commit` in the worktree also moves HEAD and flags `process-commit`
-drift, even though the commit itself does not rewrite the files the process
-already loaded. This is deliberate and matches issue #96's acceptance ("an
-instance whose HEAD hasn't moved reports no drift"):
+A normal `git commit` in the worktree also moves HEAD and flags
+`process-commit` drift, even though the commit itself does not rewrite the
+files the process already loaded. This is deliberate and matches issue #96's
+acceptance ("an instance whose HEAD hasn't moved reports no drift"):
 
 - The observed failure was `git reset --hard` to a newer PR head, which can
   be a descendant of the boot commit. A descendant-only rule
@@ -275,14 +256,14 @@ No new flags or commands.
 | Process spawn fails | Omit that process from PIDs, PIDStarts, and ProcessCommits → existing rollback |
 | Record predates `ProcessCommits` | Skip the check → no new drift for old instances |
 | No native processes | Skip the check → no result |
-| Worktree path empty during status | Health `unknown`, detail "worktree path missing" → no cwd-relative probes |
-| Worktree path empty during verify | Error before env/dependency checks → exit 1; no cwd-relative reads |
-| Worktree path empty during resume | Reject before port probes, `.env` access, or workloads → clear error; no relative cwd fallback |
+| Worktree path empty | Skip the process-commit check without running git; the broader record bug is [#98](https://github.com/apollopower/plax/issues/98) |
 | Worktree HEAD unreadable during status/verify | Skip only this check → other checks still decide health; no process-commit result is fabricated |
 | Worktree reset to another commit | `process-commit` fails naming both short SHAs → status drift, verify non-zero |
 | Worktree reset back to the boot commit | Check passes → no drift |
 | Suspend + resume | Boot commits replaced with the current HEAD → warning clears |
 | Suspended instance | Runtime checks, including this one, are skipped |
+| Process removed from the blueprint | Stale entry ignored until resume clears it |
+| Process added to the blueprint | Incomplete snapshot → no result until resume |
 | Process died | Liveness fails; the commit check may also fail → liveness remains the authoritative signal |
 | Uncommitted worktree edits | Not detected → documented limitation |
 
@@ -296,21 +277,18 @@ No new flags or commands.
 
 ### Verification (`pkg/verify/verify_test.go`)
 
-- `TestVerify_ProcessCommits_Healthy` — every recorded commit equals the
-  current commit → one passing `process-commit` result.
+- `TestVerify_ProcessCommits_Healthy` — every active process's recorded
+  commit equals the current commit → one passing result.
 - `TestVerify_ProcessCommits_Drifted` — one process has a different commit →
   a failing result naming the process and both short SHAs.
 - `TestVerify_ProcessCommits_ForwardCommitDrifts` — a commit made on top of
-  the boot commit still fails the check, documenting the conservative rule.
+  the boot commit still fails, documenting the conservative rule.
 - `TestVerify_ProcessCommits_RemovedProcessIgnored` — a persisted entry whose
   name is absent from the current blueprint process set does not fail.
 - `TestVerify_ProcessCommits_PartialMapSkipped` — a non-empty map missing an
   active process's entry produces no results, never a partial pass.
 - `TestVerify_ProcessCommits_EmptyActiveNoResults` — an empty blueprint
   process set produces no results even when stale map entries remain.
-- `TestVerify_ProcessCommits_AddedProcessSkipsCheck` — adding an active
-  process without a recorded commit silences the check until resume instead
-  of emitting a partial pass.
 - `TestVerify_ProcessCommits_LegacyRecordSkipped` — nil/empty map → no
   results.
 - `TestVerify_ProcessCommits_EmptyValueIgnored` — an entry holding `""` is
@@ -320,9 +298,9 @@ No new flags or commands.
 - `TestVerify_RunVerify_ProcessCommitDriftIsUnhealthy` — a running record
   with a drifted boot commit marks the instance unhealthy and returns a
   `VerificationError`.
-- `TestVerify_RunVerify_EmptyWorktreePathRejected` — a running record with
-  a non-empty map but no worktree path returns an error before env or
-  dependency checks; no cwd-relative reads.
+- `TestVerify_RunVerify_EmptyWorktreePathSkipsProcessCommits` — a running
+  record with a non-empty map but no worktree path produces no
+  `process-commit` result and never runs git in the caller's cwd.
 - `TestVerify_RunVerify_SuspendedSkipsProcessCommits` — a suspended record
   with a drifted map produces no `process-commit` result.
 
@@ -335,15 +313,12 @@ No new flags or commands.
 - `TestInstance_Resume_NoProcessesClearsProcessCommits` — remove every native
   process from the blueprint, resume, and confirm the stored map is cleared
   rather than left stale.
-- `TestInstance_Resume_EmptyWorktreePathRejected` — a record with no worktree
-  path fails before port probes or workloads; no `.env`, git HEAD, or process
-  start uses the caller's cwd.
 
 ### Status (`pkg/status/status_test.go`)
 
-All four cases must set `State: registry.StateRunning`; `reportDeps`
-creates a suspended record, and `LiveHealth` returns `Unknown` for suspended
-instances before any check runs.
+All cases must set `State: registry.StateRunning`; `reportDeps` creates a
+suspended record, and `LiveHealth` returns `Unknown` for suspended instances
+before any check runs.
 
 - `TestStatus_Health_FlagsStaleProcessCommit` — a running record whose boot
   commit is the parent commit, with the worktree reset to a new commit →
@@ -354,9 +329,9 @@ instances before any check runs.
 - `TestStatus_Health_LegacyRecordNoProcessCommits` — a running record without
   the field plus a live TCP listener/port so the other checks pass → `OK`
   with no `process-commit` result.
-- `TestStatus_Health_EmptyWorktreePathUnknown` — a running record with boot
-  commits but an empty worktree path reports `Unknown` ("worktree path
-  missing") without running git in the caller's cwd.
+- `TestStatus_Health_EmptyWorktreePathSkipsProcessCommitCheck` — a running
+  record with boot commits but an empty worktree path does not run git in the
+  caller's cwd; the remaining checks decide health.
 
 ### End-to-end (`cmd/plax/e2e_test.go`, Postgres-gated)
 
@@ -382,14 +357,11 @@ instances before any check runs.
 - [ ] Records written before this change still load and report no process
       drift.
 - [ ] Suspended instances skip the check.
-- [ ] A record with an empty worktree path is rejected by `resume` and
-      `verify` before workloads/env reads, and `status` reports health
-      `unknown` — none of them read cwd-relative paths.
-- [ ] A non-empty `ProcessCommits` map missing an active process's entry is
-      treated as an incomplete snapshot, never a partial pass; an empty
-      active set produces no result.
-- [ ] A process removed from the blueprint is not reported stale; its stale
-      map entry is ignored until the next resume clears it.
+- [ ] An empty worktree path skips only the process-commit check; no new
+      cwd-relative git read is introduced.
+- [ ] A process removed from the blueprint is not reported stale; a non-empty
+      map missing an active process's entry is treated as an incomplete
+      snapshot, never a partial pass.
 - [ ] A normal forward commit also reports process-commit drift, and that
       consequence is documented and tested.
 - [ ] Registry, verify, lifecycle, status, and configured E2E tests pass with
@@ -409,3 +381,9 @@ No new external modules.
   for live health, and `pkg/worktree` for `WorktreeHead`.
 - No process-manager, filesystem-watcher, or content-hashing dependency is
   introduced.
+
+## Split-out follow-up
+
+| Issue | Why it is not in this plan |
+|---|---|
+| [#98](https://github.com/apollopower/plax/issues/98) empty/missing worktree path handling | Pre-existing record-integrity bug in `resume`, `verify`, and `status`; this plan only avoids a new git read in its own check |

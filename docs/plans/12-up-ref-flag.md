@@ -104,8 +104,6 @@ to be up to date with main.
 // sourceRef is resolved by ResolveRef before branch creation. The
 // resolution step runs a forced git fetch for PR refs so the current
 // head is used even when the ref already exists locally (Plan 25).
-// Plan 25 routes --ref creation through CreateFromCommit, so this
-// signature remains for the no-ref path.
 func Create(repoRoot, name, sourceRef string) (string, error)
 
 // ResolveRef resolves a user-supplied ref. Plan 25 replaced the original
@@ -167,9 +165,10 @@ func Create(repoRoot, name, sourceRef string) (string, error) {
 ### Up changes
 
 > **Historical:** the snippets below show the original implementation. Plan
-> 25 replaces the `ResolveRef` string result with `RefResolution`, adds
-> `Deps.ResolvedCommit`, and creates the branch from that commit. Treat the
-> code below as a record, not the current contract.
+> 25 replaces the `ResolveRef` string result with `RefResolution`, adds a
+> context, and adds `Deps.ResolvedCommit` for the progress line. Branch
+> creation still uses `ResolvedRef`. Treat the code below as a record, not
+> the current contract.
 
 In `runUp` (`cmd/plax/main.go`, line 385):
 
@@ -251,7 +250,7 @@ plax up r3861                  # same as today
 | PR fetch fails | `git fetch origin +refs/pull/N/head:refs/pull/N/head` exits non-zero | Local ref present → warn with its SHA and proceed (Plan 25); no local ref → `"cannot fetch PR #N — check that 'origin' is configured and reachable and that a PR with that number exists"`, with no git output. Exit 1. |
 | Named ref not found | Both `git rev-parse <ref>` and `git rev-parse origin/<ref>` fail | `"ref <ref> not found — check the branch name or run 'git fetch'"`. Exit 1. |
 | Explicit ref not found | `git rev-parse --verify refs/...` fails | `"ref <ref> not found"`. Exit 1. |
-| Branch already exists | `git branch <name>` fails (same as today) | Same error as today. Plan 25's preflight rejects the collision before `ResolveRef`, so no PR fetch or ref mutation occurs. |
+| Branch already exists | `git branch <name>` fails (same as today) | Same error as today. Plan 25 resolves the ref first, so a forced PR fetch may happen before this collision is reported; [#101](https://github.com/apollopower/plax/issues/101) tracks reordering it. |
 | Instance already exists in registry | `GetInstance` returns true | Same error as today, also after ref resolution. |
 | Worktree in detached HEAD state | `git branch <sha>` succeeds, worktree HEAD is a bare commit | Normal operation. `SourceRef` in the registry records the original ref. `WorktreeHead` returns `ref=""` for detached HEAD (existing behaviour per plan 10). |
 | --ref combined with Ctrl-C | SIGINT during `git fetch` or `git branch` | Rollback. `git fetch` to a local ref under `refs/pull/` is safe to leave behind; Plan 25 refreshes it on the next `up` rather than skipping the fetch. |
