@@ -50,9 +50,11 @@ type RefResolution struct {
     // caller branches from the repo-root HEAD.
     Ref string
 
-    // Commit is the full 40-hex commit git branch will check out. Annotated
-    // tags are peeled to their commit. Non-empty whenever Ref is non-empty;
-    // a ref that cannot be peeled to a commit is an error.
+    // Commit is the full 40-hex commit the ref resolved to at resolution
+    // time. Annotated tags are peeled to their commit. Non-empty whenever
+    // Ref is non-empty; a ref that cannot be peeled to a commit is an
+    // error. Branch creation still uses Ref, so a ref that moves before
+    // checkout can differ (pinning is #99).
     Commit string
 
     // Warning is a non-fatal resolution warning, such as a PR ref served
@@ -214,7 +216,7 @@ plax up [--ref <ref>] <name>
 | Explicit `refs/pull/N/merge` or malformed pull ref | Treated as an explicit ref → verified locally, never refreshed |
 | Fetch succeeds, ref is not resolvable | Error → exit 1; never reuse the pre-fetch value |
 | PR force-pushed (non-fast-forward) | Forced fetch updates the local ref → new head is used |
-| Annotated tag input | Peeled to its commit for display → the shown SHA matches the checkout |
+| Annotated tag input | Peeled to its commit for display; checkout still uses the ref until [#99](https://github.com/apollopower/plax/issues/99) |
 | Revision is not a commit (tag at a tree) | `ResolveRef` error → exit 1 before branch creation |
 | Explicit non-pull `refs/...` | Verified and peeled locally as today → no network access |
 | Local ref is current | Fetch updates it in place → same SHA, no warning |

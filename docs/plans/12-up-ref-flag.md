@@ -247,7 +247,7 @@ plax up r3861                  # same as today
 |---|---|---|
 | Missing `--ref` value | `--ref ""` | Branch from repo-root HEAD (unchanged). |
 | PR number not an integer | `strconv.Atoi` fails | `"--ref 38a6: expecting a PR number, got '38a6'"`. Exit 1. |
-| PR fetch fails | `git fetch origin +refs/pull/N/head:refs/pull/N/head` exits non-zero | Local ref present → warn with its SHA and proceed (Plan 25); no local ref → `"cannot fetch PR #N — check that 'origin' is configured and reachable and that a PR with that number exists"`, with no git output. Exit 1. |
+| PR fetch fails | `git fetch origin +refs/pull/N/head:refs/pull/N/head` exits non-zero | Local ref present → warn with its SHA and proceed (Plan 25); no local ref → existing `"cannot fetch PR #N"` error, which still includes git output; sanitizing it is [#100](https://github.com/apollopower/plax/issues/100). Exit 1. |
 | Named ref not found | Both `git rev-parse <ref>` and `git rev-parse origin/<ref>` fail | `"ref <ref> not found — check the branch name or run 'git fetch'"`. Exit 1. |
 | Explicit ref not found | `git rev-parse --verify refs/...` fails | `"ref <ref> not found"`. Exit 1. |
 | Branch already exists | `git branch <name>` fails (same as today) | Same error as today. Plan 25 resolves the ref first, so a forced PR fetch may happen before this collision is reported; [#101](https://github.com/apollopower/plax/issues/101) tracks reordering it. |

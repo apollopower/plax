@@ -78,9 +78,10 @@ names; values are full 40-hex commit SHAs.
 // boot commit are ignored. active is the current blueprint process-name set;
 // entries not in active are ignored because that process was removed.
 //
-// If bootCommits is non-empty but does not cover every name in active, the
-// snapshot is incomplete: return no results rather than a partial pass.
-// An empty active set also returns no results, even if stale entries remain.
+// Coverage requires every name in active to have a non-empty entry. If
+// bootCommits is non-empty but misses an active name or holds an empty
+// value, the snapshot is incomplete: return no results rather than a
+// partial pass. An empty active set also returns no results.
 func CheckProcessCommits(currentCommit string, bootCommits map[string]string, active map[string]bool) []CheckResult
 ```
 
@@ -173,10 +174,11 @@ RunVerify:
 ```
 
 ⚠ Empty `ProcessCommits` (old record, no native processes, or a failed boot
-or current HEAD read) produces no results and does not change health. The
-same applies to individual empty values, which are ignored rather than
-treated as drift. A non-empty map that does not cover every active process
-is likewise treated as an incomplete snapshot: no partial pass.
+or current HEAD read) produces no results and does not change health. An
+empty value for an active process makes the whole snapshot incomplete, so it
+also produces no result rather than a partial pass. A non-empty map that does
+not cover every active process is likewise treated as an incomplete
+snapshot.
 
 ### Comparison in `status`
 
@@ -291,8 +293,9 @@ No new flags or commands.
   process set produces no results even when stale map entries remain.
 - `TestVerify_ProcessCommits_LegacyRecordSkipped` — nil/empty map → no
   results.
-- `TestVerify_ProcessCommits_EmptyValueIgnored` — an entry holding `""` is
-  ignored and cannot produce false drift.
+- `TestVerify_ProcessCommits_EmptyValueIncomplete` — an active process whose
+  entry is `""` makes the snapshot incomplete: no results, never a partial
+  pass.
 - `TestVerify_ProcessCommits_UnknownHeadSkipped` — empty current commit → no
   results.
 - `TestVerify_RunVerify_ProcessCommitDriftIsUnhealthy` — a running record
@@ -360,8 +363,8 @@ before any check runs.
 - [ ] An empty worktree path skips only the process-commit check; no new
       cwd-relative git read is introduced.
 - [ ] A process removed from the blueprint is not reported stale; a non-empty
-      map missing an active process's entry is treated as an incomplete
-      snapshot, never a partial pass.
+      map that misses an active process's entry or holds an empty value is
+      treated as an incomplete snapshot, never a partial pass.
 - [ ] A normal forward commit also reports process-commit drift, and that
       consequence is documented and tested.
 - [ ] Registry, verify, lifecycle, status, and configured E2E tests pass with
