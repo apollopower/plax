@@ -12,6 +12,11 @@ flag processes whose boot commit differs from the worktree's current HEAD in
 work and needs its own plan. Detection here is read-only and leaves the
 existing suspend/resume remediation intact.
 
+**Deliberate trade-off:** any HEAD movement counts, including a normal
+`git commit`; the running process did not start from the current commit.
+This keeps a reset to a newer PR head detectable. The consequence and the
+advisory alternative are recorded under "Any HEAD movement counts".
+
 ## Package layout
 
 ```text
@@ -73,6 +78,7 @@ names; values are full 40-hex commit SHAs.
 //
 // If bootCommits is non-empty but does not cover every name in active, the
 // snapshot is incomplete: return no results rather than a partial pass.
+// An empty active set also returns no results, even if stale entries remain.
 func CheckProcessCommits(currentCommit string, bootCommits map[string]string, active map[string]bool) []CheckResult
 ```
 
@@ -90,9 +96,10 @@ all <N> process(es) booted from the current worktree HEAD
 
 Both callers resolve HEAD themselves with the existing
 `worktree.WorktreeHead(rec.WorktreePath)` and skip the check when it errors.
-They must also skip when `rec.WorktreePath` is empty: `WorktreeHead("")` does
-not error, because `exec.Cmd.Dir == ""` runs git in the process's current
-directory — the repo root or an unrelated repository. Each caller also
+They must also skip when `rec.WorktreePath` is empty: `WorktreeHead("")`
+does not reliably error, because `exec.Cmd.Dir == ""` runs git in the
+process's current directory — it can silently read the repo root or an
+unrelated repository, and may fail outside any repo. Each caller also
 passes the current blueprint process-name set as `active`, so a process
 removed from the blueprint is not reported stale until the next `resume`
 clears it. `verify` imports `pkg/worktree`; that is safe because `worktree`
@@ -172,9 +179,13 @@ RunVerify:
           surface it (it can fall back to the recorded branch and still
           report OK). Do not claim otherwise.
     c. active := process names declared by deps.Blueprint.Processes;
+       if len(active) == 0 → no results (never "all 0 processes").
        append CheckProcessCommits(current, rec.ProcessCommits, active).
        ⚠ Entries for a process removed from the blueprint are ignored here,
          even if the persisted map still contains them until resume.
+       ⚠ Adding a process silences the whole check until resume because the
+         snapshot no longer covers every active name. That is deliberate:
+         a partial pass would hide drift in the existing processes.
  3. Existing database checks and health save.
 ```
 
@@ -195,7 +206,8 @@ LiveHealth:
     err != nil → current = "".
  3. results := CheckServices(...) + CheckProcesses(...)
     active := process names declared by bp.Processes
-    results += CheckProcessCommits(current, rec.ProcessCommits, active)
+    if len(active) == 0 → no process-commit result
+    else results += CheckProcessCommits(current, rec.ProcessCommits, active)
  4. Any failed result → Drift; the detail joins the failures, so the stale
     process message appears verbatim in `plax status` and drives `plax ls`
     to unhealthy.
@@ -294,6 +306,11 @@ No new flags or commands.
   name is absent from the current blueprint process set does not fail.
 - `TestVerify_ProcessCommits_PartialMapSkipped` — a non-empty map missing an
   active process's entry produces no results, never a partial pass.
+- `TestVerify_ProcessCommits_EmptyActiveNoResults` — an empty blueprint
+  process set produces no results even when stale map entries remain.
+- `TestVerify_ProcessCommits_AddedProcessSkipsCheck` — adding an active
+  process without a recorded commit silences the check until resume instead
+  of emitting a partial pass.
 - `TestVerify_ProcessCommits_LegacyRecordSkipped` — nil/empty map → no
   results.
 - `TestVerify_ProcessCommits_EmptyValueIgnored` — an entry holding `""` is
@@ -369,7 +386,8 @@ instances before any check runs.
       `verify` before workloads/env reads, and `status` reports health
       `unknown` — none of them read cwd-relative paths.
 - [ ] A non-empty `ProcessCommits` map missing an active process's entry is
-      treated as an incomplete snapshot, never a partial pass.
+      treated as an incomplete snapshot, never a partial pass; an empty
+      active set produces no result.
 - [ ] A process removed from the blueprint is not reported stale; its stale
       map entry is ignored until the next resume clears it.
 - [ ] A normal forward commit also reports process-commit drift, and that

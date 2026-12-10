@@ -26,6 +26,7 @@ pkg/status/
   status_test.go     # documents that PR code drift tracks the live pull head
 cmd/plax/
   main.go            # consume RefResolution; print the non-fatal warning
+  main_test.go       # preflight: collision rejects before any PR fetch
   e2e_test.go        # configured E2E: PR head advances between two ups
 cmd/plax/guide.md    # --ref always-current semantics
 docs/
@@ -90,10 +91,30 @@ value, while `BaseRef`/`BaseCommit` keep their existing provenance meaning.
 
 ## Algorithms
 
+### Preflight before resolution
+
+`runUp` currently resolves the ref before `instance.Up` checks whether the
+instance or branch already exists. With a forced fetch, a failed command
+would still mutate the shared `refs/pull/N/head`, and `status` uses that ref
+as `BaseRef`; another PR instance's code dimension could flip because of a
+collision failure.
+
+```
+runUp preflight (before ResolveRef):
+ 1. Open the registry read-only and reject an existing instance with the
+    same "instance %q already exists" error.
+ 2. Reject an existing plax/<name> branch with the same cleanup hint as up.
+ 3. Close the registry, then resolve the ref.
+```
+
+Keep the existing checks in `instance.Up` as defense in depth. The preflight
+is deliberately duplicated: it must run before any network side effect, and
+it must not hold the registry lock across `buildDeps`.
+
 ### Ref resolution
 
 ```text
-ResolveRef(repoRoot, ref) -> (RefResolution, error)
+ResolveRef(ctx, repoRoot, ref) -> (RefResolution, error)
 
 1. ref == "" → {"", "", ""}, nil.
 2. Classify the input:
@@ -159,6 +180,7 @@ fetch output: remote diagnostics can carry a URL with credentials.
 
 ```text
 runUp:
+ 0. Preflight instance/branch existence; reject before any fetch.
  1. res, err := worktree.ResolveRef(ctx, root, cmd.Ref)
     ⚠ ctx is the signal-aware context already created by runUp.
  2. err != nil → return before buildDeps or any side effect. A canceled
@@ -237,6 +259,7 @@ plax up [--ref <ref>] <name>
 | PR ref fetch fails, no local ref | "cannot fetch PR #N — check that 'origin' is configured and reachable and that a PR with that number exists" with no git output → exit 1; no credential leak |
 | `origin` remote missing | Same fallback/error split as any fetch failure |
 | PR number is not an integer | Existing `--ref` parse error → exit 1 |
+| Instance or branch already exists | Preflight before `ResolveRef` → error without fetching or mutating `refs/pull/N/head` |
 | Explicit `refs/pull/N/merge` or malformed pull ref | Treated as an explicit ref → verified locally, never refreshed |
 | Fetch succeeds, ref is not resolvable | Error → exit 1; never reuse the pre-fetch value |
 | Revision is not a commit (tag at a tree) | `ResolveRef` error → exit 1 before branch creation |
@@ -300,6 +323,11 @@ plax up [--ref <ref>] <name>
 
 ### CLI / end-to-end tests
 
+- `TestUp_PreflightRejectsExistingInstance` (`cmd/plax/main_test.go`) — an
+  existing instance name fails before `ResolveRef`; a remote whose fetch
+  would be observable records no fetch.
+- `TestUp_PreflightRejectsExistingBranch` — a stranded `plax/<name>` branch
+  fails with the existing cleanup hint before any fetch.
 - `TestInstance_Up_WithResolvedCommitPinsBranch` (`pkg/instance`) — set
   `Deps.SourceRef` and `Deps.ResolvedCommit`, with `Deps.ResolvedRef` pointing
   at a ref that then moves; after `Up`, the worktree HEAD equals
@@ -330,6 +358,8 @@ assertion is preferred because it proves the warning reaches the user.
 - [ ] With no local ref and an unreachable `origin`, `up --ref N` fails
       before any side effect, and the error contains no remote URL or
       credentials.
+- [ ] An existing instance name or stranded `plax/<name>` branch fails
+      before any PR fetch, so a failed `up` cannot mutate `refs/pull/N/head`.
 - [ ] SIGINT/SIGTERM during the PR fetch aborts with the context error; it
       never falls back to a stale local ref.
 - [ ] Explicit `refs/pull/N/head` refreshes; other explicit `refs/...`
