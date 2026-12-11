@@ -128,10 +128,12 @@ ResolveRef(ctx, repoRoot, ref) -> (RefResolution, error)
       ⚠ The leading "+" is required. A force-pushed PR head must replace
         the local ref; a plain fetch refuses a non-fast-forward update.
    b. Fetch succeeded: resolve fetchRef to a full commit with
-      `git rev-parse fetchRef` and return
+      `exec.CommandContext(ctx, "git", "rev-parse", "fetchRef")`. After it
+      returns, re-check ctx.Err() and return that error instead of a
+      resolution if it is set. Otherwise return
       {Ref: fetchRef, Commit: commit, Warning: ""}.
    c. Fetch failed for a non-cancellation reason and RefExists(fetchRef):
-      resolve the local ref and return
+      resolve the local ref the same way, re-check ctx.Err(), then return
       {Ref: fetchRef, Commit: localCommit,
        Warning: "could not refresh PR #N from origin; using local
                  refs/pull/N/head at <short sha>"}.
@@ -148,6 +150,12 @@ the contract that lets the caller see which commit it booted.
 ⚠ If the fetch succeeds but the ref cannot be resolved (corrupt or racing
 update), return an error rather than falling back to the previous local
 value.
+
+⚠ Every `rev-parse` runs under the parent context. The post-fetch check
+alone is not enough: a signal can land between that check and the commit
+read. Run `rev-parse` with `exec.CommandContext(ctx, ...)`, check
+`ctx.Err()` before interpreting its result, and return the context error
+instead of a resolution.
 
 ⚠ Do not delete `refs/pull/*` on `down`. Cleanup is unnecessary once every
 PR `up` refreshes, and deleting a ref would make an offline retry
@@ -203,10 +211,10 @@ plax up [--ref <ref>] <name>
 - A failed refresh with a local PR ref prints the warning and proceeds. `up`
   still exits 0 if the rest of provisioning succeeds.
 - A failed refresh without a local PR ref exits 1 before any side effect.
-- SIGINT/SIGTERM during the fetch, or after it before `rev-parse`, returns
-  the context error; it never falls back. A fetch that stalls past the
-  internal timeout is a normal fetch failure and follows the fallback/error
-  split.
+- SIGINT/SIGTERM during the fetch or a `rev-parse` returns the context
+  error; it never falls back and never returns a resolution. A fetch that
+  stalls past the internal timeout is a normal fetch failure and follows the
+  fallback/error split.
 - Branch, tag, SHA, explicit `refs/...`, and `--parent` behavior is
   unchanged; those inputs print no commit suffix.
 - No new flags, stdout records, or JSON output. Existing exit-code rules hold.
@@ -225,7 +233,7 @@ plax up [--ref <ref>] <name>
 | User is offline with a local PR ref | Warning plus the SHA used → provisioning continues |
 | PR fetch times out | Treat as a non-cancellation failure → local fallback or error |
 | SIGINT/SIGTERM during the fetch | Return the context error → no fallback, no side effects |
-| SIGINT/SIGTERM after fetch, before `rev-parse` | Return the context error → no fallback, no branch |
+| SIGINT/SIGTERM during or after `rev-parse` | Return the context error → no resolution, no fallback, no branch |
 | Offline with no local PR ref | Error → no branch, worktree, or registry record created |
 | Non-PR ref (`main`, tag, SHA, `refs/...`) | Existing behavior unchanged → no fetch, no commit suffix |
 | Instance/branch collision | Existing check in `instance.Up` after resolution → may have fetched ([#101](https://github.com/apollopower/plax/issues/101)) |
@@ -258,8 +266,10 @@ plax up [--ref <ref>] <name>
   during the fetch; the call returns the context error and does not reuse a
   local pull ref.
 - `TestWorktree_ResolveRefPRCancellationAfterFetch` — let the fetch succeed,
-  cancel before `rev-parse`; returns the context error and does not proceed
-  to branch creation.
+  then cancel while a fake `git` blocks on `rev-parse`; returns the context
+  error and an empty `RefResolution`. A `pkg/worktree` test cannot observe
+  branch creation; the empty resolution is the boundary that makes `runUp`
+  stop before `instance.Up`.
 - `TestWorktree_ResolveRefPRFetchTimeoutFallsBack` — shrink `fetchTimeout`
   and use a fake `git` wrapper that stalls only on `fetch`, delegating other
   subcommands to the real binary; with a local ref, return its SHA and a
@@ -323,7 +333,8 @@ plax up [--ref <ref>] <name>
       through to branch resolution.
 - [ ] SIGINT/SIGTERM during the PR fetch aborts with the context error; it
       never falls back to a stale local ref. Cancellation after a successful
-      fetch but before `rev-parse` also aborts without side effects.
+      fetch but before a resolution returns the context error and an empty
+      resolution, so `runUp` never reaches branch creation.
 - [ ] A stalled PR fetch times out (~30s) and follows the same fallback/error
       split as any other fetch failure.
 - [ ] Branch, tag, SHA, and explicit `refs/...` resolution perform no fetch,
