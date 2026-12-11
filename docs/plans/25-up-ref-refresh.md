@@ -127,13 +127,13 @@ ResolveRef(ctx, repoRoot, ref) -> (RefResolution, error)
         blocking a non-interactive `up`; credential helpers still work.
       ⚠ The leading "+" is required. A force-pushed PR head must replace
         the local ref; a plain fetch refuses a non-fast-forward update.
-   b. Fetch succeeded: resolve fetchRef to a full commit with
-      `exec.CommandContext(ctx, "git", "rev-parse", "fetchRef")`. After it
-      returns, re-check ctx.Err() and return that error instead of a
-      resolution if it is set. Otherwise return
-      {Ref: fetchRef, Commit: commit, Warning: ""}.
+   b. Fetch succeeded: resolve fetchRef to a full commit with the
+      context-aware rev-parse described below. After it returns, re-check
+      ctx.Err() and return that error instead of a resolution if it is set.
+      Otherwise return {Ref: fetchRef, Commit: commit, Warning: ""}.
    c. Fetch failed for a non-cancellation reason and RefExists(fetchRef):
-      resolve the local ref the same way, re-check ctx.Err(), then return
+      resolve the local ref with the same context-aware rev-parse, re-check
+      ctx.Err(), then return
       {Ref: fetchRef, Commit: localCommit,
        Warning: "could not refresh PR #N from origin; using local
                  refs/pull/N/head at <short sha>"}.
@@ -151,11 +151,17 @@ the contract that lets the caller see which commit it booted.
 update), return an error rather than falling back to the previous local
 value.
 
-⚠ Every `rev-parse` runs under the parent context. The post-fetch check
-alone is not enough: a signal can land between that check and the commit
-read. Run `rev-parse` with `exec.CommandContext(ctx, ...)`, check
-`ctx.Err()` before interpreting its result, and return the context error
-instead of a resolution.
+⚠ Every `rev-parse` runs under the parent context:
+
+```go
+cmd := exec.CommandContext(ctx, "git", "rev-parse", ref)
+cmd.Dir = repoRoot
+```
+
+Pass the computed `ref` variable, not a quoted literal, and set the
+directory explicitly. The post-fetch check alone is not enough: a signal can
+land between that check and the commit read. Check `ctx.Err()` before
+interpreting the result and return the context error instead of a resolution.
 
 ⚠ Do not delete `refs/pull/*` on `down`. Cleanup is unnecessary once every
 PR `up` refreshes, and deleting a ref would make an offline retry
