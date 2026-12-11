@@ -1,5 +1,11 @@
 # Plan 12 — `plax up` start point: `--ref` flag
 
+> **Superseded in part by [Plan 25](25-up-ref-refresh.md).** This plan's
+> original implementation fetched `refs/pull/N/head` only when it was absent
+> locally. Plan 25 makes every PR resolution refetch the current head, prints
+> the resolved commit, and warns when an offline fallback uses a stale local
+> ref. The rest of this document records the original design.
+
 ## Objective
 
 Add a `--ref` flag to `plax up` so an instance can be built from a
@@ -96,19 +102,15 @@ to be up to date with main.
 // of sourceRef.
 //
 // sourceRef is resolved by ResolveRef before branch creation. The
-// resolution step runs git fetch for remote refs that are not already
-// present.
+// resolution step runs a forced git fetch for PR refs so the current
+// head is used even when the ref already exists locally (Plan 25).
 func Create(repoRoot, name, sourceRef string) (string, error)
 
-// ResolveRef resolves a user-supplied ref string to a git commit SHA
-// (or a fully qualified ref that git branch can accept).
-//
-//   - Empty string → "" (caller uses repo-root HEAD).
-//   - Bare integer → "refs/pull/<N>/head" (fetched if needed).
-//   - Prefixed "pr/<N>" → "refs/pull/<N>/head" (fetched if needed).
-//   - Branch/tag/SHA → verified via `git rev-parse --verify`.
-//   - Explicit refs/ prefix → verified as-is.
-func ResolveRef(repoRoot, ref string) (string, error)
+// ResolveRef resolves a user-supplied ref. Plan 25 replaced the original
+// (string, error) result with (RefResolution, error), added a context for
+// cancellation-aware fetches, and surfaces a stale-local-PR warning. See
+// docs/plans/25-up-ref-refresh.md for the current contract.
+func ResolveRef(ctx context.Context, repoRoot, ref string) (RefResolution, error)
 ```
 
 ---
@@ -119,24 +121,10 @@ func ResolveRef(repoRoot, ref string) (string, error)
 
 ```
 ResolveRef(repoRoot, ref):
-  1. If ref is "" → return "", nil.
-  2. If ref is all digits, or starts with "pr/" followed by digits:
-     a. Strip "pr/" prefix if present. Call the result N.
-     b. Construct fetchRef = "refs/pull/" + N + "/head".
-     c. If `git rev-parse --verify refs/pull/N/head` fails:
-        - Run `git fetch origin refs/pull/N/head:refs/pull/N/head`.
-        - ⚠ Fetch failure: return error "cannot fetch PR #N — does the remote
-          have a PR with that number? Try 'gh pr view N' to confirm."
-     d. Return fetchRef.
-  3. If ref starts with "refs/" → verify with `git rev-parse --verify <ref>`.
-     ⚠ Not found: error "ref <ref> not found".
-     Return ref.
-  4. Otherwise (branch, tag, or short SHA):
-     a. Try `git rev-parse --verify <ref>`.
-     b. If that fails, try `git rev-parse --verify origin/<ref>`.
-     c. ⚠ Both fail: error "ref <ref> not found — check the branch name or
-        run 'git fetch'".
-     d. Return the first one that worked.
+  See plan 25, "Algorithms → PR ref resolution", for the current contract.
+  PR refs are force-fetched on every resolution, the resolved commit is
+  returned, and a failed refresh falls back to an existing local ref with
+  a warning. The original skip-if-present steps in this plan are historical.
 ```
 
 ### Create changes
@@ -164,14 +152,22 @@ func Create(repoRoot, name, sourceRef string) (string, error) {
    `plax/<name>`. This is fine — the worktree gets checked out at that
    commit, and the user can later check out branches inside it.
 
-⚠ `worktree.HeadRef(deps.RepoRoot)` (line 169 of `up.go`) still records
-   the repo root's HEAD as `BaseRef`/`BaseCommit` — those are provenance
-   ("what was the repo root when `up` was run?"), not a description of the
-   worktree's contents. The `SourceRef` field records what the user
-   intended to build from. Together, the drift report can say "instance
-   built from PR #3861 (when repo root was at main@abc1234)".
+⚠ `BaseRef`/`BaseCommit` are not always the repo root's HEAD. In current
+   `up.go`, an instance started with `--ref` records `BaseRef = ResolvedRef`
+   and `BaseCommit` = the worktree's HEAD at creation; only an instance
+   without `--ref` or `--parent` falls back to `HeadRef(deps.RepoRoot)`.
+   `SourceRef` still records the user's original input. The record therefore
+   carries "built from PR #3861 at 6a89294" (or the parent's exact HEAD for a
+   stacked child); status uses the live PR head for code drift while
+   `BaseCommit` preserves the worktree HEAD at creation. Plan 25's progress
+   line prints the resolution-time commit; the two can differ if the ref
+   moves before branch creation (#99).
 
 ### Up changes
+
+> **Historical:** the snippets below show the original implementation and
+> predate Plan 25's `RefResolution`/context changes. Treat them as a record,
+> not the current contract.
 
 In `runUp` (`cmd/plax/main.go`, line 385):
 
@@ -209,8 +205,10 @@ BaseRef:    baseRef,
 BaseCommit: baseCommit,
 ```
 
-`BaseRef` and `BaseCommit` remain the repo root's HEAD at creation time
-— they are provenance, not the instance's content identity.
+`BaseRef`/`BaseCommit` are provenance for the instance's start point: the
+resolved `--ref` (or the parent's exact HEAD for `--parent`) and worktree
+HEAD when one was used, or the repo-root HEAD for a plain `up`. They are not
+a live description of the worktree's current HEAD.
 
 ---
 
@@ -225,7 +223,7 @@ BaseCommit: baseCommit,
 | Default | No `--ref` → branch from repo-root HEAD (unchanged from today) |
 | Exit 0 | Instance created from specified ref |
 | Exit 1 | Ref resolution fails (ref not found, fetch failed, invalid PR number) |
-| Stderr | "creating branch and worktree from <ref>…" when `--ref` is used |
+| Stderr | "creating branch and worktree from <ref> @ <short sha>…" when `--ref` is a PR number (Plan 25 adds the resolved commit) |
 | Summary | No change — the summary already prints the branch name (`plax/<name>`). The worktree sits at the source ref's commit. |
 
 ### `--ref` argument format
@@ -248,19 +246,22 @@ plax up r3861                  # same as today
 |---|---|---|
 | Missing `--ref` value | `--ref ""` | Branch from repo-root HEAD (unchanged). |
 | PR number not an integer | `strconv.Atoi` fails | `"--ref 38a6: expecting a PR number, got '38a6'"`. Exit 1. |
-| PR fetch fails | `git fetch origin refs/pull/N/head` exits non-zero | `"cannot fetch PR #N — does the remote have a PR with that number?"`. Exit 1. |
+| PR fetch fails | `git fetch origin +refs/pull/N/head:refs/pull/N/head` exits non-zero | Local ref present → warn with its SHA and proceed (Plan 25); no local ref → existing `"cannot fetch PR #N"` error, which still includes git output; sanitizing it is [#100](https://github.com/apollopower/plax/issues/100). Exit 1. |
 | Named ref not found | Both `git rev-parse <ref>` and `git rev-parse origin/<ref>` fail | `"ref <ref> not found — check the branch name or run 'git fetch'"`. Exit 1. |
 | Explicit ref not found | `git rev-parse --verify refs/...` fails | `"ref <ref> not found"`. Exit 1. |
-| Branch already exists | `git branch <name>` fails (same as today) | Same error as today — the instance name collision is caught before ref resolution. |
-| Instance already exists in registry | `GetInstance` returns true | Same error as today. |
+| Branch already exists | `git branch <name>` fails (same as today) | Same error as today. Plan 25 resolves the ref first, so a forced PR fetch may happen before this collision is reported; [#101](https://github.com/apollopower/plax/issues/101) tracks reordering it. |
+| Instance already exists in registry | `GetInstance` returns true | Same error as today, also after ref resolution. |
 | Worktree in detached HEAD state | `git branch <sha>` succeeds, worktree HEAD is a bare commit | Normal operation. `SourceRef` in the registry records the original ref. `WorktreeHead` returns `ref=""` for detached HEAD (existing behaviour per plan 10). |
-| --ref combined with Ctrl-C | SIGINT during `git fetch` or `git branch` | Rollback. `git fetch` to a local ref under `refs/pull/` is safe to leave behind — it only adds a ref, and a subsequent `up` call skips the fetch. |
+| --ref combined with Ctrl-C | SIGINT during `git fetch` or `git branch` | Rollback. `git fetch` to a local ref under `refs/pull/` is safe to leave behind; Plan 25 refreshes it on the next `up` rather than skipping the fetch. |
 
 ---
 
 ## Tests
 
 ### Unit tests
+
+> **Historical:** these names and signatures predate Plan 25. The current
+> result type and test list live in `25-up-ref-refresh.md`.
 
 **`pkg/worktree/worktree_test.go`:**
 
@@ -303,7 +304,7 @@ with a second branch:
 - [x] `plax up i1 --ref main` creates an instance branched from `main` (explicitly, same result as the default when on `main`)
 - [x] `plax up i1 --ref other-branch` creates an instance branched from `other-branch`, and commands run inside the worktree see that branch's file contents
 - [x] `plax up i1 --ref <sha>` creates a worktree at that commit; the worktree is in detached HEAD state and the instance is usable
-- [x] `plax up i1 --ref pr/3861` and `plax up i1 --ref 3861` both resolve to `refs/pull/3861/head` via `git fetch` when the ref is not already present
+- [x] `plax up i1 --ref pr/3861` and `plax up i1 --ref 3861` both resolve to `refs/pull/3861/head` via `git fetch` (originally only when absent; Plan 25 refreshes on every use)
 - [x] `plax up i1 --ref nonexistent` fails with a clear error message before any side effects
 - [x] `plax status i1` reports the source ref when one was used
 - [x] `InstanceRecord.SourceRef` is populated with the user-supplied `--ref` value (not the resolved SHA)
@@ -329,6 +330,7 @@ All work uses existing project packages:
 
 Standard library additions:
 
+- `context` — cancellation-aware `ResolveRef` fetch (Plan 25)
 - `strconv` — PR number parsing in `ResolveRef`
 - `os/exec` — `git fetch` in `ResolveRef`
 

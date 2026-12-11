@@ -133,6 +133,8 @@ JSON, checked into the repo root as `plax.json`. No comments.
 | 22 | [`22-work-records.md`](22-work-records.md) | Durable per-instance work records and stacked instance lineage |
 | 23 | [`23-db-timeouts.md`](23-db-timeouts.md) | Bound Postgres operations and cleanup, interrupt migration/seed scripts, and report incomplete teardown (#82; implemented, merged via #88) |
 | 24 | [`24-test-starvation.md`](24-test-starvation.md) | Deterministic canonical Postgres test scheduling and visible setup failures (scoped #83 hardening; merged via #90, infrastructure-CI follow-up validated in #92) |
+| 25 | [`25-up-ref-refresh.md`](25-up-ref-refresh.md) | Always refresh PR refs for `up --ref`, print the resolved commit, and warn on offline fallback (#95) |
+| 26 | [`26-process-boot-commit.md`](26-process-boot-commit.md) | Record the native processes' boot commit and flag stale processes in `status`/`verify` (#96) |
 
 ---
 
