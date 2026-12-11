@@ -126,13 +126,15 @@ check treats it as unavailable rather than as drift.
 ### Recording the boot commit in `resume`
 
 ```text
-1. After the suspended instance passes its existing port/container/env
-   checks: if rec.WorktreePath == "", skip the lookup (do not call
-   WorktreeHead with an empty path). Otherwise resolve the worktree HEAD once,
-   with the same warn-and-continue rule.
-2. Restart containers and spawn processes.
-3. Set ProcessCommit = "" before the process block, then set it to the
-   resolved commit only if at least one native process started.
+1. Run the existing resume sequence unchanged: start containers, then run the
+   existing env checks.
+2. Immediately before spawning native processes: set ProcessCommit = "";
+   if rec.WorktreePath == "", skip the lookup (do not call WorktreeHead with
+   an empty path). Otherwise resolve the worktree HEAD once, with the same
+   warn-and-continue rule.
+3. Spawn processes.
+4. Set ProcessCommit to the resolved commit only if at least one native
+   process started.
    ⚠ This clears a stale value when the blueprint no longer declares native
      processes, and after a failed HEAD lookup.
 ```

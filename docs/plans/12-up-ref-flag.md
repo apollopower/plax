@@ -159,8 +159,9 @@ func Create(repoRoot, name, sourceRef string) (string, error) {
    `SourceRef` still records the user's original input. The record therefore
    carries "built from PR #3861 at 6a89294" (or the parent's exact HEAD for a
    stacked child); status uses the live PR head for code drift while
-   `BaseCommit` preserves the booted commit. Plan 25 relies on `BaseCommit`
-   carrying the resolved start commit.
+   `BaseCommit` preserves the worktree HEAD at creation. Plan 25's progress
+   line prints the resolution-time commit; the two can differ if the ref
+   moves before branch creation (#99).
 
 ### Up changes
 

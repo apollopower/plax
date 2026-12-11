@@ -154,10 +154,13 @@ runUp:
  5. Continue with the existing up lifecycle.
 
 up.go progress line:
- if Deps.ResolvedCommit != "":
-     "creating branch and worktree from <SourceRef> @ <short ResolvedCommit>..."
+ if Deps.SourceRef != "":
+     if Deps.ResolvedCommit != "":
+         "creating branch and worktree from <SourceRef> @ <short ResolvedCommit>..."
+     else:
+         "creating branch and worktree from <SourceRef>..."   // non-PR, existing
  else:
-     "creating branch and worktree..."   // unchanged, including --parent
+     "creating branch and worktree..."   // no --ref, including --parent
 ```
 
 The short form is the first seven hex characters. The summary stays on
@@ -228,6 +231,9 @@ plax up [--ref <ref>] <name>
 - `TestWorktree_ResolveRefNonPRUnchanged` — branch, tag, SHA, and explicit
   `refs/...` inputs return `Commit == ""`, `Warning == ""`, and perform no
   fetch. Keep the existing non-PR tests and add the empty-commit assertions.
+- `TestInstance_Up_NonPRRefKeepsProgressLine` — `SourceRef` and `ResolvedRef`
+  set with `ResolvedCommit == ""` (a branch/tag/SHA ref) still prints
+  `creating branch and worktree from <ref>...`, with no `@` suffix.
 - Update the existing PR tests to pass a context and assert `Ref` and
   `Commit`. The PR fixtures must gain a bare `origin`; a local-only fixture
   would exercise the offline-fallback path instead of the fetch.
