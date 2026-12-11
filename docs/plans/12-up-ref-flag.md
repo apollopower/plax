@@ -121,7 +121,7 @@ func ResolveRef(ctx context.Context, repoRoot, ref string) (RefResolution, error
 
 ```
 ResolveRef(repoRoot, ref):
-  See plan 25, "Algorithms → Ref resolution", for the current contract.
+  See plan 25, "Algorithms → PR ref resolution", for the current contract.
   PR refs are force-fetched on every resolution, the resolved commit is
   returned, and a failed refresh falls back to an existing local ref with
   a warning. The original skip-if-present steps in this plan are historical.
@@ -164,11 +164,9 @@ func Create(repoRoot, name, sourceRef string) (string, error) {
 
 ### Up changes
 
-> **Historical:** the snippets below show the original implementation. Plan
-> 25 replaces the `ResolveRef` string result with `RefResolution`, adds a
-> context, and adds `Deps.ResolvedCommit` for the progress line. Branch
-> creation still uses `ResolvedRef`. Treat the code below as a record, not
-> the current contract.
+> **Historical:** the snippets below show the original implementation and
+> predate Plan 25's `RefResolution`/context changes. Treat them as a record,
+> not the current contract.
 
 In `runUp` (`cmd/plax/main.go`, line 385):
 
