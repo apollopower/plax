@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -108,6 +109,11 @@ type RefResolution struct {
 // previous value and do not run in parallel.
 var fetchTimeout = 30 * time.Second
 
+// fetchWaitDelay bounds Wait after the fetch is killed. A remote helper can
+// escape the process group and keep the output pipe open; without this,
+// CombinedOutput blocks on EOF even after the group kill.
+var fetchWaitDelay = 2 * time.Second
+
 // ResolveRef resolves a user-supplied ref string to a git ref that can be
 // passed to `git branch <name> <ref>`.
 //
@@ -167,6 +173,21 @@ func resolvePRRef(ctx context.Context, repoRoot, n string) (RefResolution, error
 	cmd := exec.CommandContext(fctx, "git", "fetch", "origin", "+"+fetchRef+":"+fetchRef)
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	// git fetch spawns a remote helper that inherits the output pipe. Kill
+	// the whole process group so a stalled helper cannot hold CombinedOutput
+	// open after the timeout or a signal.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	cmd.WaitDelay = fetchWaitDelay
 	out, fetchErr := cmd.CombinedOutput()
 
 	// A fetch timeout is an ordinary fetch failure; a canceled parent is an

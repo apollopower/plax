@@ -532,15 +532,13 @@ fi
 }
 
 func TestWorktree_ResolveRefPRFetchTimeoutFallsBack(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	runGit(t, repo, "update-ref", "refs/pull/7/head", "HEAD")
+	want := revParse(t, repo, "refs/pull/7/head")
+
 	old := fetchTimeout
 	fetchTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { fetchTimeout = old })
-
-	repo, _ := initRepoWithRemote(t)
-	pushPRRef(t, repo, "origin", "7", "HEAD")
-	if _, err := ResolveRef(context.Background(), repo, "7"); err != nil {
-		t.Fatalf("seed local ref: %v", err)
-	}
 
 	fakeGit(t, `
 if [ "$1" = "fetch" ]; then exec sleep 30; fi
@@ -550,11 +548,40 @@ if [ "$1" = "fetch" ]; then exec sleep 30; fi
 	if err != nil {
 		t.Fatalf("timeout fallback: %v", err)
 	}
-	if got.Commit != revParse(t, repo, "refs/pull/7/head") {
-		t.Errorf("Commit = %q, want local ref", got.Commit)
+	if got.Commit != want {
+		t.Errorf("Commit = %q, want local ref %q", got.Commit, want)
 	}
 	if got.Warning == "" {
 		t.Error("timeout fallback should warn")
+	}
+}
+
+func TestWorktree_ResolveRefPRFetchKillsHelperProcess(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	runGit(t, repo, "update-ref", "refs/pull/7/head", "HEAD")
+	want := revParse(t, repo, "refs/pull/7/head")
+
+	old := fetchTimeout
+	fetchTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { fetchTimeout = old })
+
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then
+  sleep 30 &
+  wait
+fi
+`)
+
+	start := time.Now()
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("timeout fallback: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("ResolveRef took %s; a helper kept the output pipe open", elapsed)
+	}
+	if got.Commit != want || got.Warning == "" {
+		t.Errorf("got %+v, want local %s with a warning", got, want)
 	}
 }
 
