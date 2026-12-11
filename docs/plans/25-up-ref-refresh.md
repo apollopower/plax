@@ -66,6 +66,11 @@ type RefResolution struct {
 // returns {Ref: input, Commit: "", Warning: ""}. A canceled context aborts
 // without fallback.
 func ResolveRef(ctx context.Context, repoRoot, ref string) (RefResolution, error)
+
+// fetchTimeout bounds one PR ref fetch. A package variable so tests can
+// shrink it; it is not user-configurable. Tests that change it restore the
+// previous value and do not run in parallel.
+var fetchTimeout = 30 * time.Second
 ```
 
 `RefResolution` is internal API only; it has no JSON tags and is not
@@ -106,14 +111,22 @@ ResolveRef(ctx, repoRoot, ref) -> (RefResolution, error)
       {Ref: selected, Commit: "", Warning: ""}.
    ⚠ Do not fetch, peel, or print anything for non-PR inputs.
 3. fetchRef := "refs/pull/" + N + "/head".
-   a. Run with exec.CommandContext:
-        git fetch origin +refs/pull/N/head:refs/pull/N/head
+   a. fctx, cancel := context.WithTimeout(ctx, fetchTimeout); defer cancel()
+      cmd := exec.CommandContext(fctx, "git", "fetch", "origin",
+                                "+refs/pull/N/head:refs/pull/N/head")
+      cmd.Dir = repoRoot
+      cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+      ⚠ The timeout is a fetch failure, not a cancellation: with a local
+        ref, warn and fall back; without one, return the fetch error.
+      ⚠ After the fetch returns, check the parent ctx: if ctx.Err() != nil,
+        return that error and do not touch the local ref. runUp derives it
+        from SIGINT/SIGTERM, so falling back would continue an `up` the user
+        aborted. A timeout in fctx with a live parent is a fetch failure and
+        does fall back.
+      ⚠ GIT_TERMINAL_PROMPT=0 prevents an interactive credential prompt from
+        blocking a non-interactive `up`; credential helpers still work.
       ⚠ The leading "+" is required. A force-pushed PR head must replace
         the local ref; a plain fetch refuses a non-fast-forward update.
-      ⚠ Cancellation is not an offline fallback. If ctx is done, return the
-        context error and do not touch the local ref. runUp derives this
-        context from SIGINT/SIGTERM, so falling back would continue an `up`
-        the user aborted.
    b. Fetch succeeded: resolve fetchRef to a full commit with
       `git rev-parse fetchRef` and return
       {Ref: fetchRef, Commit: commit, Warning: ""}.
@@ -191,7 +204,8 @@ plax up [--ref <ref>] <name>
   still exits 0 if the rest of provisioning succeeds.
 - A failed refresh without a local PR ref exits 1 before any side effect.
 - SIGINT/SIGTERM during the fetch returns the context error; it never falls
-  back.
+  back. A fetch that stalls past the internal timeout is a normal fetch
+  failure and follows the fallback/error split.
 - Branch, tag, SHA, explicit `refs/...`, and `--parent` behavior is
   unchanged; those inputs print no commit suffix.
 - No new flags, stdout records, or JSON output. Existing exit-code rules hold.
@@ -208,6 +222,7 @@ plax up [--ref <ref>] <name>
 | PR force-pushed (non-fast-forward) | Forced fetch updates the local ref → new head is used |
 | Local PR ref is current | Fetch updates it in place → same SHA, no warning |
 | User is offline with a local PR ref | Warning plus the SHA used → provisioning continues |
+| PR fetch times out | Treat as a non-cancellation failure → local fallback or error |
 | SIGINT/SIGTERM during the fetch | Return the context error → no fallback, no side effects |
 | Offline with no local PR ref | Error → no branch, worktree, or registry record created |
 | Non-PR ref (`main`, tag, SHA, `refs/...`) | Existing behavior unchanged → no fetch, no commit suffix |
@@ -228,15 +243,24 @@ plax up [--ref <ref>] <name>
 - `TestWorktree_ResolveRefPRFetchCancellationNoFallback` — cancel the context
   during the fetch; the call returns the context error and does not reuse a
   local pull ref.
+- `TestWorktree_ResolveRefPRFetchTimeoutFallsBack` — shrink `fetchTimeout`
+  and use a fake `git` wrapper that stalls only on `fetch`, delegating other
+  subcommands to the real binary; with a local ref, return its SHA and a
+  warning.
+- `TestWorktree_ResolveRefPRFetchTimeoutWithoutLocal` — same stalled fetch
+  with no local ref → error.
 - `TestWorktree_ResolveRefNonPRUnchanged` — branch, tag, SHA, and explicit
   `refs/...` inputs return `Commit == ""`, `Warning == ""`, and perform no
   fetch. Keep the existing non-PR tests and add the empty-commit assertions.
-- `TestInstance_Up_NonPRRefKeepsProgressLine` — `SourceRef` and `ResolvedRef`
-  set with `ResolvedCommit == ""` (a branch/tag/SHA ref) still prints
-  `creating branch and worktree from <ref>...`, with no `@` suffix.
 - Update the existing PR tests to pass a context and assert `Ref` and
   `Commit`. The PR fixtures must gain a bare `origin`; a local-only fixture
   would exercise the offline-fallback path instead of the fetch.
+
+### Lifecycle test (`pkg/instance/up_test.go`)
+
+- `TestInstance_Up_NonPRRefKeepsProgressLine` — `SourceRef` and `ResolvedRef`
+  set with `ResolvedCommit == ""` (a branch/tag/SHA ref) still prints
+  `creating branch and worktree from <ref>...`, with no `@` suffix.
 
 ### End-to-end tests (`cmd/plax/e2e_test.go`, Postgres-gated)
 
@@ -261,6 +285,8 @@ plax up [--ref <ref>] <name>
       before any side effect.
 - [ ] SIGINT/SIGTERM during the PR fetch aborts with the context error; it
       never falls back to a stale local ref.
+- [ ] A stalled PR fetch times out (~30s) and follows the same fallback/error
+      split as any other fetch failure.
 - [ ] Branch, tag, SHA, explicit `refs/...`, and `--parent` resolution are
       unchanged and print no commit suffix.
 - [ ] The offline fallback warning is a fixed sentence with a short SHA and
@@ -273,9 +299,10 @@ plax up [--ref <ref>] <name>
 
 No new external modules.
 
-- Standard library: `context` (cancellation-aware fetch), `os/exec`
-  (fetch and rev-parse), `strconv` (PR parsing, already imported), and
-  `strings` (the `pr/` prefix).
+- Standard library: `context` (cancellation-aware, bounded fetch), `os`
+  (environment for the prompt guard), `os/exec` (fetch and rev-parse),
+  `strconv` (PR parsing, already imported), `strings` (the `pr/` prefix), and
+  `time` (the fetch timeout).
 - Existing internal packages: `pkg/worktree`, `pkg/instance`, and the
   existing `github.com/alecthomas/kong` CLI structs.
 - No `gh` dependency: `git fetch origin +refs/pull/N/head:...` works with
