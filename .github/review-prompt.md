@@ -66,8 +66,9 @@ ships no UI. Protect correctness and code health, not personal style.
    a plan exists for this work, check the implementation against it; do not
    demand a new plan for a small fix.
 5. **Claims and compatibility.** Does the diff do what the title and body say?
-   Check JSON tags, no comments in `plax.json`, records on stdout and chatter
-   on stderr, and any backward-compatibility promise.
+   Check JSON tags (`json:"field_name"`, `omitempty` only for optional fields),
+   no comments in `plax.json`, records on stdout and chatter on stderr, and any
+   backward-compatibility promise.
 
 ## Plax invariants
 
