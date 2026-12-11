@@ -92,6 +92,20 @@ class ReviewTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     review.inputs()
 
+    def test_review_prompt_is_trusted_and_encodes_the_scope_bar(self):
+        workflow = (ROOT / ".github/workflows/opencode.yml").read_text()
+        self.assertIn(".github/review-prompt.md", workflow)
+        self.assertIn("REVIEW_PROMPT<<PLAX_REVIEW_PROMPT", workflow)
+        prompt = (ROOT / ".github/review-prompt.md").read_text()
+        for phrase in (
+            "Report only issues introduced or exposed by this PR",
+            "Do not re-raise an accepted trade-off",
+            "Prefer no finding over a speculative one",
+            "path:line",
+            "LGTM",
+        ):
+            self.assertIn(phrase, prompt)
+
     def test_prepare_collects_metadata_and_patch(self):
         meta = {
             "headRefOid": SHA,
