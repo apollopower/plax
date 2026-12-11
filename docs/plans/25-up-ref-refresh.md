@@ -23,7 +23,7 @@ are unchanged.
 ```text
 pkg/worktree/
   worktree.go        # RefResolution; forced PR ref fetch and fallback warning
-  worktree_test.go   # refetch, fallback, cancellation, non-PR regression tests
+  worktree_test.go   # refetch, force-push, timeout, fallback, cancellation, non-PR tests
 pkg/instance/
   instance.go        # Deps.ResolvedCommit for the progress line
   up.go              # "from <source> @ <short sha>" for PR refs
@@ -203,9 +203,10 @@ plax up [--ref <ref>] <name>
 - A failed refresh with a local PR ref prints the warning and proceeds. `up`
   still exits 0 if the rest of provisioning succeeds.
 - A failed refresh without a local PR ref exits 1 before any side effect.
-- SIGINT/SIGTERM during the fetch returns the context error; it never falls
-  back. A fetch that stalls past the internal timeout is a normal fetch
-  failure and follows the fallback/error split.
+- SIGINT/SIGTERM during the fetch, or after it before `rev-parse`, returns
+  the context error; it never falls back. A fetch that stalls past the
+  internal timeout is a normal fetch failure and follows the fallback/error
+  split.
 - Branch, tag, SHA, explicit `refs/...`, and `--parent` behavior is
   unchanged; those inputs print no commit suffix.
 - No new flags, stdout records, or JSON output. Existing exit-code rules hold.
@@ -224,6 +225,7 @@ plax up [--ref <ref>] <name>
 | User is offline with a local PR ref | Warning plus the SHA used → provisioning continues |
 | PR fetch times out | Treat as a non-cancellation failure → local fallback or error |
 | SIGINT/SIGTERM during the fetch | Return the context error → no fallback, no side effects |
+| SIGINT/SIGTERM after fetch, before `rev-parse` | Return the context error → no fallback, no branch |
 | Offline with no local PR ref | Error → no branch, worktree, or registry record created |
 | Non-PR ref (`main`, tag, SHA, `refs/...`) | Existing behavior unchanged → no fetch, no commit suffix |
 | Instance/branch collision | Existing check in `instance.Up` after resolution → may have fetched ([#101](https://github.com/apollopower/plax/issues/101)) |
@@ -235,14 +237,29 @@ plax up [--ref <ref>] <name>
 - `TestWorktree_ResolveRefPRRefetchesExistingLocalRef` — a bare origin gains
   a new commit on `refs/pull/7/head`; a second `ResolveRef` returns the new
   SHA, proving presence alone no longer short-circuits the fetch.
+- `TestWorktree_ResolveRefPRForcePushReplacesLocalRef` — rewind the remote
+  PR ref to a different commit (non-fast-forward); a second `ResolveRef`
+  replaces the local ref and returns the rewritten SHA. This is the test that
+  fails without the leading `+` in the refspec.
 - `TestWorktree_ResolveRefPRFetchFailureFallsBackToLocal` — local ref exists,
   origin is unreachable; returns the local SHA, a non-empty warning naming
   it, and no error.
+- `TestWorktree_ResolveRefPRFallbackWarningSanitized` — the fake `git` prints
+  a remote URL and a secret to stderr and fails the fetch; the warning
+  contains neither, only the fixed sentence and the short SHA.
 - `TestWorktree_ResolveRefPRFetchFailureWithoutLocal` — unreachable origin,
   no local ref; returns an error and no resolution.
+- `TestWorktree_ResolveRefPRFetchSucceedsRefUnresolvable` — the fake `git`
+  lets `fetch` succeed but fails the following `rev-parse`; returns an error
+  and never reuses the pre-fetch value.
+- `TestWorktree_ResolveRefPRPrefixNonInteger` — `pr/abc` returns the
+  existing PR-number error; it must not fall through to branch resolution.
 - `TestWorktree_ResolveRefPRFetchCancellationNoFallback` — cancel the context
   during the fetch; the call returns the context error and does not reuse a
   local pull ref.
+- `TestWorktree_ResolveRefPRCancellationAfterFetch` — let the fetch succeed,
+  cancel before `rev-parse`; returns the context error and does not proceed
+  to branch creation.
 - `TestWorktree_ResolveRefPRFetchTimeoutFallsBack` — shrink `fetchTimeout`
   and use a fake `git` wrapper that stalls only on `fetch`, delegating other
   subcommands to the real binary; with a local ref, return its SHA and a
@@ -250,49 +267,69 @@ plax up [--ref <ref>] <name>
 - `TestWorktree_ResolveRefPRFetchTimeoutWithoutLocal` — same stalled fetch
   with no local ref → error.
 - `TestWorktree_ResolveRefNonPRUnchanged` — branch, tag, SHA, and explicit
-  `refs/...` inputs return `Commit == ""`, `Warning == ""`, and perform no
-  fetch. Keep the existing non-PR tests and add the empty-commit assertions.
+  `refs/...` inputs return `Commit == ""` and `Warning == ""`.
+- `TestWorktree_ResolveRefNonPRNoFetch` — with `origin` pointed at a missing
+  path and a fake `git` recorder, the same non-PR inputs succeed with zero
+  `fetch` calls. Add a tag fixture; the current tests have no tag case.
 - Update the existing PR tests to pass a context and assert `Ref` and
   `Commit`. The PR fixtures must gain a bare `origin`; a local-only fixture
   would exercise the offline-fallback path instead of the fetch.
 
-### Lifecycle test (`pkg/instance/up_test.go`)
+### Lifecycle tests (`pkg/instance/up_test.go`)
 
 - `TestInstance_Up_NonPRRefKeepsProgressLine` — `SourceRef` and `ResolvedRef`
   set with `ResolvedCommit == ""` (a branch/tag/SHA ref) still prints
   `creating branch and worktree from <ref>...`, with no `@` suffix.
+- `TestInstance_Up_PRRefProgressLine` — `SourceRef = "7"`,
+  `ResolvedRef = "refs/pull/7/head"`, and `ResolvedCommit` set; stderr
+  contains `creating branch and worktree from 7 @ <first 7 hex>...` as its
+  own line.
 
 ### End-to-end tests (`cmd/plax/e2e_test.go`, Postgres-gated)
 
 - `TestEndToEnd_UpWithRefRefreshesPRHead` — seed a bare origin with
   `refs/pull/7/head`; `up --ref 7`; capture the worktree HEAD and the stderr
   line; advance the remote PR ref; `down` then `up --ref 7`; assert the
-  second worktree is at the new head and the stderr line shows it.
+  second worktree is at the new head and the stderr line shows the
+  seven-character short SHA.
+- `TestEndToEnd_UpWithRefForcePush` — after the first `up`, rewrite the
+  remote PR ref to a different commit (non-fast-forward); `down` then
+  `up --ref 7`; assert the worktree follows the rewritten head. Keep this
+  separate from the fast-forward case so a missing `+` is unmistakable.
 - `TestEndToEnd_UpWithRefOfflineFallsBack` — with a local PR ref present and
   `origin` pointed at a missing path, `up --ref 7` succeeds, stderr contains
   the fallback warning and the local short SHA, and the worktree is at that
-  commit.
+  commit. Assert the warning does not include the missing path.
+- `TestEndToEnd_UpWithRefNoLocalFailsBeforeSideEffects` — delete the local
+  PR ref and point `origin` at a missing path; `up --ref 7` fails, and no
+  branch, worktree, or registry entry is created.
+- Extend `TestEndToEnd_UpWithRef` to assert the `other-branch` case prints
+  `creating branch and worktree from other-branch...` with no `@` suffix.
 
 ## Acceptance criteria
 
 - [ ] After a new push to PR N, `plax up b --ref N` checks out the PR's
       current head even when `refs/pull/N/head` already exists locally.
-- [ ] `plax up --ref N` and `plax up --ref pr/N` print the resolved commit
-      SHA in the progress line.
+- [ ] After a force-push to PR N, `plax up b --ref N` replaces the local ref
+      and checks out the rewritten head.
+- [ ] `plax up --ref N` and `plax up --ref pr/N` print
+      `creating branch and worktree from <ref> @ <7-hex>...`.
 - [ ] With a local ref and an unreachable `origin`, `up --ref N` proceeds and
-      warns with the SHA it used.
+      warns with the SHA it used; the warning contains no remote URL or fetch
+      output.
 - [ ] With no local ref and an unreachable `origin`, `up --ref N` fails
-      before any side effect.
+      before any side effect: no branch, no worktree, no registry record.
+- [ ] `pr/<non-integer>` fails with the PR-number error and does not fall
+      through to branch resolution.
 - [ ] SIGINT/SIGTERM during the PR fetch aborts with the context error; it
-      never falls back to a stale local ref.
+      never falls back to a stale local ref. Cancellation after a successful
+      fetch but before `rev-parse` also aborts without side effects.
 - [ ] A stalled PR fetch times out (~30s) and follows the same fallback/error
       split as any other fetch failure.
-- [ ] Branch, tag, SHA, explicit `refs/...`, and `--parent` resolution are
-      unchanged and print no commit suffix.
-- [ ] The offline fallback warning is a fixed sentence with a short SHA and
-      never includes git fetch output or a remote URL.
-- [ ] Unit tests pass with the race detector; the configured E2E scenario
-      passes; `gofmt`, `go vet`, `golangci-lint`, and `make check` pass.
+- [ ] Branch, tag, SHA, and explicit `refs/...` resolution perform no fetch,
+      are unchanged, and print no commit suffix. `--parent` is unchanged.
+- [ ] Unit tests pass with the race detector; the configured E2E scenarios
+      pass; `gofmt`, `go vet`, `golangci-lint`, and `make check` pass.
 - [ ] Guide, manual, plan 12, and the plan index describe the new behavior.
 
 ## Dependencies
