@@ -3,6 +3,7 @@ package worktree
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // BranchName returns the git branch name for an instance.
@@ -85,17 +87,38 @@ func CreateFromCommit(repoRoot, name, commit string) (string, error) {
 // fullSHARx matches a complete, unabbreviated Git commit ID.
 var fullSHARx = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
+// RefResolution is the outcome of resolving a user-supplied --ref value.
+type RefResolution struct {
+	// Ref is a git ref or commit accepted by `git branch`. Empty means the
+	// caller branches from the repo-root HEAD.
+	Ref string
+
+	// Commit is the full 40-hex commit Ref pointed to at resolution time.
+	// Set only for PR refs, where the caller prints it. Empty for branch,
+	// tag, SHA, and explicit-ref inputs, whose behavior is unchanged.
+	Commit string
+
+	// Warning is a non-fatal PR resolution warning, such as a stale local
+	// ref after a failed refresh. Empty when clean or for non-PR refs.
+	Warning string
+}
+
+// fetchTimeout bounds one PR ref fetch. A package variable so tests can
+// shrink it; it is not user-configurable. Tests that change it restore the
+// previous value and do not run in parallel.
+var fetchTimeout = 30 * time.Second
+
 // ResolveRef resolves a user-supplied ref string to a git ref that can be
 // passed to `git branch <name> <ref>`.
 //
-//	""                   → "" (caller uses repo-root HEAD)
-//	"123" or "pr/123"    → "refs/pull/123/head" (fetched if needed)
+//	""                   → {"", "", ""} (caller uses repo-root HEAD)
+//	"123" or "pr/123"    → "refs/pull/123/head", always refetched
 //	"refs/..."           → verified as-is
 //	branch/tag/SHA       → verified via git rev-parse --verify
-func ResolveRef(repoRoot, ref string) (string, error) {
+func ResolveRef(ctx context.Context, repoRoot, ref string) (RefResolution, error) {
 	// Step 1: empty string — caller uses repo-root HEAD.
 	if ref == "" {
-		return "", nil
+		return RefResolution{}, nil
 	}
 
 	// PR number (bare integer or pr/N).
@@ -110,35 +133,94 @@ func ResolveRef(repoRoot, ref string) (string, error) {
 	}
 	if isPR {
 		if _, err := strconv.Atoi(n); err != nil {
-			return "", fmt.Errorf("--ref %q: expecting a PR number, got %q", ref, n)
+			return RefResolution{}, fmt.Errorf("--ref %q: expecting a PR number, got %q", ref, n)
 		}
-		fetchRef := "refs/pull/" + n + "/head"
-		if !RefExists(repoRoot, fetchRef) {
-			cmd := exec.Command("git", "fetch", "origin", fetchRef+":"+fetchRef)
-			cmd.Dir = repoRoot
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return "", fmt.Errorf("cannot fetch PR #%s — does the remote have a PR with that number? Try 'gh pr view %s' to confirm: %s", n, n, strings.TrimSpace(string(out)))
-			}
-		}
-		return fetchRef, nil
+		return resolvePRRef(ctx, repoRoot, n)
 	}
 
 	// Explicit refs/ prefix.
 	if strings.HasPrefix(ref, "refs/") {
 		if !RefExists(repoRoot, ref) {
-			return "", fmt.Errorf("ref %q not found", ref)
+			return RefResolution{}, fmt.Errorf("ref %q not found", ref)
 		}
-		return ref, nil
+		return RefResolution{Ref: ref}, nil
 	}
 
 	// Branch, tag, or short SHA.
 	if RefExists(repoRoot, ref) {
-		return ref, nil
+		return RefResolution{Ref: ref}, nil
 	}
 	if RefExists(repoRoot, "origin/"+ref) {
-		return "origin/" + ref, nil
+		return RefResolution{Ref: "origin/" + ref}, nil
 	}
-	return "", fmt.Errorf("ref %q not found — check the branch name or run 'git fetch'", ref)
+	return RefResolution{}, fmt.Errorf("ref %q not found — check the branch name or run 'git fetch'", ref)
+}
+
+// resolvePRRef always refreshes refs/pull/N/head. A failed refresh falls
+// back to a local ref with a sanitized warning; without a local ref it
+// fails before the caller creates any side effect.
+func resolvePRRef(ctx context.Context, repoRoot, n string) (RefResolution, error) {
+	fetchRef := "refs/pull/" + n + "/head"
+
+	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(fctx, "git", "fetch", "origin", "+"+fetchRef+":"+fetchRef)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, fetchErr := cmd.CombinedOutput()
+
+	// A fetch timeout is an ordinary fetch failure; a canceled parent is an
+	// aborted up and must never fall back to a stale local ref.
+	if ctx.Err() != nil {
+		return RefResolution{}, ctx.Err()
+	}
+	if fetchErr != nil {
+		if !RefExists(repoRoot, fetchRef) {
+			return RefResolution{}, fmt.Errorf("cannot fetch PR #%s — does the remote have a PR with that number? Try 'gh pr view %s' to confirm: %s", n, n, strings.TrimSpace(string(out)))
+		}
+		commit, err := resolveCommit(ctx, repoRoot, fetchRef)
+		if err != nil {
+			return RefResolution{}, err
+		}
+		return RefResolution{
+			Ref:     fetchRef,
+			Commit:  commit,
+			Warning: fmt.Sprintf("could not refresh PR #%s from origin; using local %s at %s", n, fetchRef, shortCommit(commit)),
+		}, nil
+	}
+
+	commit, err := resolveCommit(ctx, repoRoot, fetchRef)
+	if err != nil {
+		return RefResolution{}, err
+	}
+	return RefResolution{Ref: fetchRef, Commit: commit}, nil
+}
+
+// resolveCommit reads a ref under the parent context. The context check
+// after the read closes the window between a successful fetch and the
+// resolution: a signal there must abort, not return a commit.
+func resolveCommit(ctx context.Context, repoRoot, ref string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", ref)
+	cmd.Dir = repoRoot
+	out, err := cmd.Output()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if err != nil {
+		return "", fmt.Errorf("worktree: resolve %s: %w", ref, err)
+	}
+	commit := strings.TrimSpace(string(out))
+	if !fullSHARx.MatchString(commit) {
+		return "", fmt.Errorf("worktree: %s did not resolve to a full commit", ref)
+	}
+	return commit, nil
+}
+
+func shortCommit(commit string) string {
+	if len(commit) > 7 {
+		return commit[:7]
+	}
+	return commit
 }
 
 // AddExclude appends a pattern to a linked worktree's local exclude file

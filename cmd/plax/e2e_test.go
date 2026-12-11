@@ -870,6 +870,12 @@ func TestEndToEnd_UpWithRef(t *testing.T) {
 	if err != nil {
 		t.Fatalf("up r1 --ref other-branch: %v\nstderr: %s", err, stderr)
 	}
+	if !strings.Contains(stderr, "creating branch and worktree from other-branch...") {
+		t.Errorf("non-PR progress line missing:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "from other-branch @") {
+		t.Errorf("non-PR progress line gained a commit suffix:\n%s", stderr)
+	}
 
 	// Verify the worktree contains the other-branch content.
 	reg := openRegistryFile(t, repo)
@@ -927,6 +933,150 @@ func TestEndToEnd_UpWithRef(t *testing.T) {
 	}
 	if _, _, err := runPlax(bin, repo, "down", "r2", "--pg-url", pgURL); err != nil {
 		t.Fatalf("down r2: %v", err)
+	}
+}
+
+// TestEndToEnd_UpWithRefRefreshesPRHead verifies that a second up with the
+// same PR number fetches the advanced head instead of reusing the local ref.
+func TestEndToEnd_UpWithRefRefreshesPRHead(t *testing.T) {
+	repo, origin := initFixtureRepoWithPRRef(t)
+	pgURL, bin := prepareRefE2E(t, repo)
+	t.Cleanup(func() { _, _, _ = runPlax(bin, repo, "down", "r1", "--pg-url", pgURL) })
+
+	first := runGit(t, repo, "rev-parse", "HEAD")
+	_, stderr, err := runPlax(bin, repo, "up", "r1", "--ref", "7", "--pg-url", pgURL)
+	if err != nil {
+		t.Fatalf("up r1: %v\nstderr: %s", err, stderr)
+	}
+	want := "creating branch and worktree from 7 @ " + first[:7] + "..."
+	if !strings.Contains(stderr, want) {
+		t.Errorf("first progress line missing %q:\n%s", want, stderr)
+	}
+	if got := instanceHead(t, repo, "r1"); got != first {
+		t.Errorf("r1 HEAD = %s, want %s", got, first)
+	}
+
+	second := advancePRRef(t, repo, origin, "7", "advance PR head")
+	if _, _, err := runPlax(bin, repo, "down", "r1", "--pg-url", pgURL); err != nil {
+		t.Fatalf("down r1: %v", err)
+	}
+	_, stderr, err = runPlax(bin, repo, "up", "r1", "--ref", "7", "--pg-url", pgURL)
+	if err != nil {
+		t.Fatalf("second up r1: %v\nstderr: %s", err, stderr)
+	}
+	want = "creating branch and worktree from 7 @ " + second[:7] + "..."
+	if !strings.Contains(stderr, want) {
+		t.Errorf("second progress line missing %q:\n%s", want, stderr)
+	}
+	if got := instanceHead(t, repo, "r1"); got != second {
+		t.Errorf("r1 HEAD after refresh = %s, want %s", got, second)
+	}
+}
+
+// TestEndToEnd_UpWithRefForcePush verifies the forced refspec, not just a
+// fast-forward advance.
+func TestEndToEnd_UpWithRefForcePush(t *testing.T) {
+	repo, origin := initFixtureRepoWithPRRef(t)
+	pgURL, bin := prepareRefE2E(t, repo)
+	t.Cleanup(func() { _, _, _ = runPlax(bin, repo, "down", "r1", "--pg-url", pgURL) })
+
+	first := runGit(t, repo, "rev-parse", "HEAD")
+	_, stderr, err := runPlax(bin, repo, "up", "r1", "--ref", "7", "--pg-url", pgURL)
+	if err != nil {
+		t.Fatalf("up r1: %v\nstderr: %s", err, stderr)
+	}
+	if got := instanceHead(t, repo, "r1"); got != first {
+		t.Errorf("r1 HEAD = %s, want %s", got, first)
+	}
+
+	rewritten := rewritePRRef(t, repo, origin, "7", "rewritten PR head")
+	if rewritten == first {
+		t.Fatal("fixture did not rewrite the commit")
+	}
+	if _, _, err := runPlax(bin, repo, "down", "r1", "--pg-url", pgURL); err != nil {
+		t.Fatalf("down r1: %v", err)
+	}
+	_, stderr, err = runPlax(bin, repo, "up", "r1", "--ref", "7", "--pg-url", pgURL)
+	if err != nil {
+		t.Fatalf("second up r1: %v\nstderr: %s", err, stderr)
+	}
+	want := "creating branch and worktree from 7 @ " + rewritten[:7] + "..."
+	if !strings.Contains(stderr, want) {
+		t.Errorf("progress line missing rewritten head %q:\n%s", want, stderr)
+	}
+	if got := instanceHead(t, repo, "r1"); got != rewritten {
+		t.Errorf("r1 HEAD after force-push = %s, want %s", got, rewritten)
+	}
+}
+
+// TestEndToEnd_UpWithRefOfflineFallsBack verifies the sanitized warning and
+// the local commit when origin is unreachable but the ref is cached.
+func TestEndToEnd_UpWithRefOfflineFallsBack(t *testing.T) {
+	repo, _ := initFixtureRepoWithPRRef(t)
+	pgURL, bin := prepareRefE2E(t, repo)
+	t.Cleanup(func() { _, _, _ = runPlax(bin, repo, "down", "r1", "--pg-url", pgURL) })
+
+	first := runGit(t, repo, "rev-parse", "HEAD")
+	if _, stderr, err := runPlax(bin, repo, "up", "r1", "--ref", "7", "--pg-url", pgURL); err != nil {
+		t.Fatalf("first up r1: %v\nstderr: %s", err, stderr)
+	}
+	if _, _, err := runPlax(bin, repo, "down", "r1", "--pg-url", pgURL); err != nil {
+		t.Fatalf("down r1: %v", err)
+	}
+
+	missing := filepath.Join(t.TempDir(), "missing-origin")
+	runGit(t, repo, "remote", "set-url", "origin", missing)
+
+	_, stderr, err := runPlax(bin, repo, "up", "r1", "--ref", "7", "--pg-url", pgURL)
+	if err != nil {
+		t.Fatalf("offline up r1: %v\nstderr: %s", err, stderr)
+	}
+	want := "warning: could not refresh PR #7 from origin; using local refs/pull/7/head at " + first[:7]
+	if !strings.Contains(stderr, want) {
+		t.Errorf("offline warning missing %q:\n%s", want, stderr)
+	}
+	if strings.Contains(stderr, "missing-origin") {
+		t.Errorf("offline warning leaked the remote path:\n%s", stderr)
+	}
+	if got := instanceHead(t, repo, "r1"); got != first {
+		t.Errorf("offline r1 HEAD = %s, want local %s", got, first)
+	}
+}
+
+// TestEndToEnd_UpWithRefNoLocalFailsBeforeSideEffects verifies a failed
+// refresh without a cached ref creates nothing.
+func TestEndToEnd_UpWithRefNoLocalFailsBeforeSideEffects(t *testing.T) {
+	repo, _ := initFixtureRepoWithPRRef(t)
+	pgURL, bin := prepareRefE2E(t, repo)
+	t.Cleanup(func() { _, _, _ = runPlax(bin, repo, "down", "r1", "--pg-url", pgURL) })
+	t.Cleanup(func() { _, _, _ = runPlax(bin, repo, "down", "r2", "--pg-url", pgURL) })
+
+	if _, stderr, err := runPlax(bin, repo, "up", "r1", "--ref", "7", "--pg-url", pgURL); err != nil {
+		t.Fatalf("up r1: %v\nstderr: %s", err, stderr)
+	}
+	if _, _, err := runPlax(bin, repo, "down", "r1", "--pg-url", pgURL); err != nil {
+		t.Fatalf("down r1: %v", err)
+	}
+
+	runGit(t, repo, "update-ref", "-d", "refs/pull/7/head")
+	runGit(t, repo, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing-origin"))
+
+	_, stderr, err := runPlax(bin, repo, "up", "r2", "--ref", "7", "--pg-url", pgURL)
+	if err == nil {
+		t.Fatalf("up r2 should fail without a local ref\nstderr: %s", stderr)
+	}
+	if !strings.Contains(stderr, "cannot fetch PR #7") {
+		t.Errorf("error missing cannot-fetch message:\n%s", stderr)
+	}
+	if worktree.BranchExists(repo, "r2") {
+		t.Error("failed resolution created the instance branch")
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, worktree.WorktreeRelPath("r2"))); !os.IsNotExist(statErr) {
+		t.Errorf("failed resolution created a worktree: %v", statErr)
+	}
+	reg := openRegistryFile(t, repo)
+	if _, ok := reg.Instances["r2"]; ok {
+		t.Error("failed resolution registered r2")
 	}
 }
 
@@ -1033,6 +1183,68 @@ func initFixtureRepoWithBranch(t *testing.T) string {
 	}
 
 	return dir
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %s", args, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// initFixtureRepoWithPRRef seeds a bare origin whose refs/pull/7/head starts
+// at the fixture's current HEAD.
+func initFixtureRepoWithPRRef(t *testing.T) (repo, origin string) {
+	t.Helper()
+	repo = initFixtureRepo(t)
+	origin = t.TempDir()
+	runGit(t, repo, "init", "--bare", origin)
+	runGit(t, repo, "remote", "add", "origin", origin)
+	runGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
+	runGit(t, repo, "push", "origin", "HEAD:refs/pull/7/head")
+	return repo, origin
+}
+
+func advancePRRef(t *testing.T, repo, origin, n, msg string) string {
+	t.Helper()
+	runGit(t, repo, "commit", "--allow-empty", "-m", msg)
+	runGit(t, repo, "push", origin, "HEAD:refs/pull/"+n+"/head")
+	return runGit(t, repo, "rev-parse", "HEAD")
+}
+
+func rewritePRRef(t *testing.T, repo, origin, n, msg string) string {
+	t.Helper()
+	runGit(t, repo, "commit", "--amend", "-m", msg)
+	runGit(t, repo, "push", "--force", origin, "HEAD:refs/pull/"+n+"/head")
+	return runGit(t, repo, "rev-parse", "HEAD")
+}
+
+func prepareRefE2E(t *testing.T, repo string) (pgURL, bin string) {
+	t.Helper()
+	pgURL = e2ePrereqs(t)
+	bin = buildPlax(t)
+	suffix := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(t.Name(), "/", "_"), "#", "_"))
+	t.Setenv("PLAX_BASE_NAME", "plax_e2e_"+suffix)
+	_, stderr, err := runPlax(bin, repo, "base", "reset", "--pg-url", pgURL)
+	if err != nil {
+		t.Fatalf("base reset: %v\nstderr: %s", err, stderr)
+	}
+	t.Cleanup(func() { dropBaseDB(t, pgURL) })
+	return pgURL, bin
+}
+
+func instanceHead(t *testing.T, repo, name string) string {
+	t.Helper()
+	reg := openRegistryFile(t, repo)
+	rec, ok := reg.Instances[name]
+	if !ok {
+		t.Fatalf("instance %q not in registry", name)
+	}
+	return runGit(t, rec.WorktreePath, "rev-parse", "HEAD")
 }
 
 // TestEndToEnd_UpMigrations verifies that plain `plax up` applies pending

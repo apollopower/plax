@@ -227,12 +227,18 @@ plax up --skip migrate,verify <name>  # skip provisioning steps
 ```
 
 `--ref` accepts a branch name, `pr/42`, a bare integer (treated as a PR
-number), or a commit SHA. `plax up` branches `plax/<name>`, creates the
-worktree, network, ports, derived `.env`, cloned database(s), applies
-pending migrations, starts containers and processes, then verifies. The
-summary prints the worktree path, branch, database name, ports, logs dir,
-and scratch dir — capture it, it is everything needed to work inside the
-instance.
+number), or a commit SHA. PR numbers are always refreshed from `origin`
+before the branch is created; the progress line prints the resolved commit
+(`creating branch and worktree from 42 @ 6a89294...`). If the refresh fails
+but `refs/pull/42/head` exists locally, `plax up` warns with the commit it
+used and continues. If no local ref exists, it fails before creating the
+branch or worktree. Branch, tag, SHA, and explicit `refs/...` inputs are
+resolved locally and print no commit suffix. `plax up` branches
+`plax/<name>`, creates the worktree, network, ports, derived `.env`, cloned
+database(s), applies pending migrations, starts containers and processes,
+then verifies. The summary prints the worktree path, branch, database name,
+ports, logs dir, and scratch dir — capture it, it is everything needed to
+work inside the instance.
 
 `--intent <file>` tracks the instance with a work record (see [Work
 records](#work-records)); the file's content is the task statement.

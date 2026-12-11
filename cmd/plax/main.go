@@ -697,9 +697,12 @@ func runUp(cmd UpCmd) error {
 		return err
 	}
 
-	resolvedRef, err := worktree.ResolveRef(root, cmd.Ref)
+	res, err := worktree.ResolveRef(ctx, root, cmd.Ref)
 	if err != nil {
 		return err
+	}
+	if res.Warning != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", res.Warning)
 	}
 
 	deps, err := buildDeps(ctx, root, cmd.PgURL)
@@ -713,7 +716,8 @@ func runUp(cmd UpCmd) error {
 	deps.Registry.BlueprintStamp = stamp.Compute(root, deps.Blueprint)
 
 	deps.SourceRef = cmd.Ref
-	deps.ResolvedRef = resolvedRef
+	deps.ResolvedRef = res.Ref
+	deps.ResolvedCommit = res.Commit
 	if rec != nil && rec.BaseCommit != "" {
 		// A stacked child records the parent's exact HEAD as its base.
 		deps.ResolvedRef = rec.BaseCommit
