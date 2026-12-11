@@ -96,6 +96,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 .github/scripts/opencode_review.py prepare
+      # The prompt is versioned with the workflow and read from the trusted
+      # workflow SHA, never from the PR under review.
       - name: Load trusted review prompt
         run: |
           {
