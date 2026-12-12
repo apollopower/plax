@@ -29,6 +29,14 @@ import (
 // image exiting immediately — without pretending to be a readiness check.
 const settleDelay = 300 * time.Millisecond
 
+// shortCommit is the seven-character prefix used in progress lines.
+func shortCommit(commit string) string {
+	if len(commit) > 7 {
+		return commit[:7]
+	}
+	return commit
+}
+
 // validSkipSteps are the provisioning steps --skip may name. Defined
 // centrally so callers cannot add arbitrary names through the CLI.
 var validSkipSteps = map[string]bool{
@@ -206,7 +214,11 @@ func up(ctx context.Context, deps *Deps, name string, opts UpOptions, cleanupTim
 
 	// Step 1: Create branch and worktree.
 	if deps.SourceRef != "" {
-		fmt.Fprintf(os.Stderr, "creating branch and worktree from %s...\n", deps.SourceRef)
+		if deps.ResolvedCommit != "" {
+			fmt.Fprintf(os.Stderr, "creating branch and worktree from %s @ %s...\n", deps.SourceRef, shortCommit(deps.ResolvedCommit))
+		} else {
+			fmt.Fprintf(os.Stderr, "creating branch and worktree from %s...\n", deps.SourceRef)
+		}
 	} else {
 		fmt.Fprintf(os.Stderr, "creating branch and worktree...\n")
 	}

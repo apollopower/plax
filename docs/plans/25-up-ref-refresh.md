@@ -324,30 +324,30 @@ plax up [--ref <ref>] <name>
 
 ## Acceptance criteria
 
-- [ ] After a new push to PR N, `plax up b --ref N` checks out the PR's
+- [x] After a new push to PR N, `plax up b --ref N` checks out the PR's
       current head even when `refs/pull/N/head` already exists locally.
-- [ ] After a force-push to PR N, `plax up b --ref N` replaces the local ref
+- [x] After a force-push to PR N, `plax up b --ref N` replaces the local ref
       and checks out the rewritten head.
-- [ ] `plax up --ref N` and `plax up --ref pr/N` print
+- [x] `plax up --ref N` and `plax up --ref pr/N` print
       `creating branch and worktree from <ref> @ <7-hex>...`.
-- [ ] With a local ref and an unreachable `origin`, `up --ref N` proceeds and
+- [x] With a local ref and an unreachable `origin`, `up --ref N` proceeds and
       warns with the SHA it used; the warning contains no remote URL or fetch
       output.
-- [ ] With no local ref and an unreachable `origin`, `up --ref N` fails
+- [x] With no local ref and an unreachable `origin`, `up --ref N` fails
       before any side effect: no branch, no worktree, no registry record.
-- [ ] `pr/<non-integer>` fails with the PR-number error and does not fall
+- [x] `pr/<non-integer>` fails with the PR-number error and does not fall
       through to branch resolution.
-- [ ] SIGINT/SIGTERM during the PR fetch aborts with the context error; it
+- [x] SIGINT/SIGTERM during the PR fetch aborts with the context error; it
       never falls back to a stale local ref. Cancellation after a successful
       fetch but before a resolution returns the context error and an empty
       resolution, so `runUp` never reaches branch creation.
-- [ ] A stalled PR fetch times out (~30s) and follows the same fallback/error
+- [x] A stalled PR fetch times out (~30s) and follows the same fallback/error
       split as any other fetch failure.
-- [ ] Branch, tag, SHA, and explicit `refs/...` resolution perform no fetch,
+- [x] Branch, tag, SHA, and explicit `refs/...` resolution perform no fetch,
       are unchanged, and print no commit suffix. `--parent` is unchanged.
-- [ ] Unit tests pass with the race detector; the configured E2E scenarios
+- [x] Unit tests pass with the race detector; the configured E2E scenarios
       pass; `gofmt`, `go vet`, `golangci-lint`, and `make check` pass.
-- [ ] Guide, manual, plan 12, and the plan index describe the new behavior.
+- [x] Guide, manual, plan 12, and the plan index describe the new behavior.
 
 ## Dependencies
 

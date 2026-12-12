@@ -9,7 +9,7 @@ Run `make check` for formatting, vet, lint, and tests. Also run `gofmt -s -l .`,
 # No real Postgres connections; integration and CLI E2E skip before setup.
 env -u PLAX_TEST_POSTGRES_URL make test
 
-# Full suite, including real Postgres and all eight CLI E2E scenarios.
+# Full suite, including real Postgres and all CLI E2E scenarios.
 PLAX_TEST_POSTGRES_URL='<isolated-test-url>' make check
 ```
 
@@ -139,7 +139,7 @@ The `test-and-lint` workflow has two independent jobs on fresh hosted runners:
   check against its TCP listener and a dynamically assigned host port. It installs
   `psql`, checks git/python3/psql/docker and the Docker daemon, and sets an explicit
   disposable test URL only for `make test`. `GOFLAGS=-v` exposes individual test
-  results, including the eight CLI E2E scenarios and child-only helper skips.
+  results, including the CLI E2E scenarios and child-only helper skips.
   The canonical target supplies `-race -count=1 -timeout=10m -p=1`.
 
 Both jobs have a 20-minute whole-job limit; the package watchdog remains 10m.

@@ -345,6 +345,55 @@ func TestInstance_Up_SkipVerifyRetainsSettleCheck(t *testing.T) {
 	assertNoResidue(t, deps, "i1")
 }
 
+func TestInstance_Up_NonPRRefKeepsProgressLine(t *testing.T) {
+	deps, _, _ := testDeps(t, testBlueprint())
+	t.Cleanup(func() { cleanupInstance(t, deps, "i1") })
+
+	ref, _, err := worktree.HeadRef(deps.RepoRoot)
+	if err != nil {
+		t.Fatalf("HeadRef: %v", err)
+	}
+	deps.SourceRef = ref
+	deps.ResolvedRef = ref
+
+	stderr := captureStderr(t, func() error {
+		return Up(context.Background(), deps, "i1", UpOptions{})
+	})
+	want := "creating branch and worktree from " + ref + "...\n"
+	if !strings.Contains(stderr, want) {
+		t.Errorf("progress line missing %q:\n%s", want, stderr)
+	}
+	if strings.Contains(stderr, "from "+ref+" @") {
+		t.Errorf("non-PR ref gained a commit suffix:\n%s", stderr)
+	}
+}
+
+func TestInstance_Up_PRRefProgressLine(t *testing.T) {
+	deps, _, _ := testDeps(t, testBlueprint())
+	t.Cleanup(func() { cleanupInstance(t, deps, "i1") })
+
+	_, commit, err := worktree.HeadRef(deps.RepoRoot)
+	if err != nil {
+		t.Fatalf("HeadRef: %v", err)
+	}
+	cmd := exec.Command("git", "update-ref", "refs/pull/7/head", "HEAD")
+	cmd.Dir = deps.RepoRoot
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed PR ref: %s", out)
+	}
+	deps.SourceRef = "7"
+	deps.ResolvedRef = "refs/pull/7/head"
+	deps.ResolvedCommit = commit
+
+	stderr := captureStderr(t, func() error {
+		return Up(context.Background(), deps, "i1", UpOptions{})
+	})
+	want := "creating branch and worktree from 7 @ " + commit[:7] + "...\n"
+	if !strings.Contains(stderr, want) {
+		t.Errorf("progress line = missing %q:\n%s", want, stderr)
+	}
+}
+
 func TestInstance_Up_UnknownSkipHasNoSideEffects(t *testing.T) {
 	deps, bm, drv := testDeps(t, testBlueprint())
 

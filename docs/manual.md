@@ -595,6 +595,13 @@ plax up --ref 42 myfeature       # bare integer also treated as PR number
 plax up --ref abc1234 myfeature
 ```
 
+PR numbers (`42` or `pr/42`) are always refreshed from `origin` on every
+`up`, so a new push to the PR is picked up without a manual `git fetch`.
+The progress line shows the resolved commit:
+`creating branch and worktree from 42 @ 6a89294...`. If the refresh fails
+but a local `refs/pull/42/head` exists, Plax warns with the commit it used
+and continues; with no local ref, it fails before creating anything.
+
 Track the instance with a work record by supplying an intent file:
 
 ```sh

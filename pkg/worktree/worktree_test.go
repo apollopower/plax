@@ -1,11 +1,15 @@
 package worktree
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func initRepo(t *testing.T) string {
@@ -262,114 +266,402 @@ func TestWorktree_WorktreeHeadMissingPath(t *testing.T) {
 
 func TestWorktree_ResolveRefEmpty(t *testing.T) {
 	repo := initRepo(t)
-	got, err := ResolveRef(repo, "")
+	got, err := ResolveRef(context.Background(), repo, "")
 	if err != nil {
 		t.Fatalf("ResolveRef(\"\"): %v", err)
 	}
-	if got != "" {
-		t.Errorf("ResolveRef(\"\") = %q, want \"\"", got)
+	if got != (RefResolution{}) {
+		t.Errorf("ResolveRef(\"\") = %+v, want zero value", got)
 	}
 }
 
 func TestWorktree_ResolveRefPRNumber(t *testing.T) {
-	repo := initRepo(t)
-	// Seed a local ref to avoid a real fetch.
-	seedPRRef(t, repo, "42")
+	repo, _ := initRepoWithRemote(t)
+	pushPRRef(t, repo, "origin", "42", "HEAD")
+	want := revParse(t, repo, "HEAD")
 
-	got, err := ResolveRef(repo, "42")
+	got, err := ResolveRef(context.Background(), repo, "42")
 	if err != nil {
 		t.Fatalf("ResolveRef(\"42\"): %v", err)
 	}
-	if got != "refs/pull/42/head" {
-		t.Errorf("ResolveRef(\"42\") = %q, want refs/pull/42/head", got)
+	if got.Ref != "refs/pull/42/head" {
+		t.Errorf("Ref = %q, want refs/pull/42/head", got.Ref)
+	}
+	if got.Commit != want {
+		t.Errorf("Commit = %q, want %q", got.Commit, want)
+	}
+	if got.Warning != "" {
+		t.Errorf("Warning = %q, want empty", got.Warning)
 	}
 }
 
 func TestWorktree_ResolveRefPRNumberPrefixed(t *testing.T) {
-	repo := initRepo(t)
-	seedPRRef(t, repo, "42")
+	repo, _ := initRepoWithRemote(t)
+	pushPRRef(t, repo, "origin", "42", "HEAD")
+	want := revParse(t, repo, "HEAD")
 
-	got, err := ResolveRef(repo, "pr/42")
+	got, err := ResolveRef(context.Background(), repo, "pr/42")
 	if err != nil {
 		t.Fatalf("ResolveRef(\"pr/42\"): %v", err)
 	}
-	if got != "refs/pull/42/head" {
-		t.Errorf("ResolveRef(\"pr/42\") = %q, want refs/pull/42/head", got)
+	if got.Ref != "refs/pull/42/head" {
+		t.Errorf("Ref = %q, want refs/pull/42/head", got.Ref)
+	}
+	if got.Commit != want {
+		t.Errorf("Commit = %q, want %q", got.Commit, want)
 	}
 }
 
-func TestWorktree_ResolveRefBranchName(t *testing.T) {
-	repo := initRepo(t)
+func TestWorktree_ResolveRefPRRefetchesExistingLocalRef(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	pushPRRef(t, repo, "origin", "7", "HEAD")
+	if _, err := ResolveRef(context.Background(), repo, "7"); err != nil {
+		t.Fatalf("first ResolveRef: %v", err)
+	}
 
-	got, err := ResolveRef(repo, "main")
+	newHead := commitEmpty(t, repo, "advance PR head")
+	pushPRRef(t, repo, "origin", "7", "HEAD")
+
+	got, err := ResolveRef(context.Background(), repo, "7")
 	if err != nil {
-		t.Fatalf("ResolveRef(\"main\"): %v", err)
+		t.Fatalf("second ResolveRef: %v", err)
 	}
-	if got != "main" {
-		t.Errorf("ResolveRef(\"main\") = %q, want \"main\"", got)
+	if got.Commit != newHead {
+		t.Errorf("Commit = %q, want new head %q", got.Commit, newHead)
+	}
+	if local := revParse(t, repo, "refs/pull/7/head"); local != newHead {
+		t.Errorf("local PR ref = %q, want %q", local, newHead)
 	}
 }
 
-func TestWorktree_ResolveRefOriginBranch(t *testing.T) {
+func TestWorktree_ResolveRefPRForcePushReplacesLocalRef(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	pushPRRef(t, repo, "origin", "7", "HEAD")
+	first, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("first ResolveRef: %v", err)
+	}
+
+	runGit(t, repo, "commit", "--amend", "-m", "rewritten PR head", "--allow-empty")
+	rewritten := revParse(t, repo, "HEAD")
+	if rewritten == first.Commit {
+		t.Fatal("fixture did not rewrite the commit")
+	}
+	forcePushPRRef(t, repo, "origin", "7", "HEAD")
+
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("second ResolveRef: %v", err)
+	}
+	if got.Commit != rewritten {
+		t.Errorf("Commit = %q, want rewritten head %q", got.Commit, rewritten)
+	}
+}
+
+func TestWorktree_ResolveRefPRFetchFailureFallsBackToLocal(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	pushPRRef(t, repo, "origin", "7", "HEAD")
+	first, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("first ResolveRef: %v", err)
+	}
+
+	missing := filepath.Join(t.TempDir(), "missing-origin")
+	runGit(t, repo, "remote", "set-url", "origin", missing)
+
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("fallback ResolveRef: %v", err)
+	}
+	if got.Commit != first.Commit {
+		t.Errorf("Commit = %q, want local %q", got.Commit, first.Commit)
+	}
+	if !strings.Contains(got.Warning, "could not refresh PR #7 from origin") {
+		t.Errorf("Warning = %q, want the fixed fallback sentence", got.Warning)
+	}
+	if !strings.Contains(got.Warning, first.Commit[:7]) {
+		t.Errorf("Warning = %q, want short SHA %q", got.Warning, first.Commit[:7])
+	}
+	if strings.Contains(got.Warning, "missing-origin") {
+		t.Errorf("Warning leaked the remote path: %q", got.Warning)
+	}
+}
+
+func TestWorktree_ResolveRefPRFallbackWarningSanitized(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	pushPRRef(t, repo, "origin", "7", "HEAD")
+	first, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("first ResolveRef: %v", err)
+	}
+
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then
+  echo "https://user:sekret@example.invalid/repo" >&2
+  echo "TOKEN=sekret" >&2
+  exit 1
+fi
+`)
+
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("fallback ResolveRef: %v", err)
+	}
+	for _, leak := range []string{"https://", "sekret", "TOKEN", "example.invalid"} {
+		if strings.Contains(got.Warning, leak) {
+			t.Errorf("Warning leaked %q: %s", leak, got.Warning)
+		}
+	}
+	if !strings.Contains(got.Warning, first.Commit[:7]) {
+		t.Errorf("Warning = %q, want short SHA %q", got.Warning, first.Commit[:7])
+	}
+}
+
+func TestWorktree_ResolveRefPRFetchFailureWithoutLocal(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	missing := filepath.Join(t.TempDir(), "missing-origin")
+	runGit(t, repo, "remote", "set-url", "origin", missing)
+
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err == nil {
+		t.Fatal("ResolveRef should fail without a local ref")
+	}
+	if got != (RefResolution{}) {
+		t.Errorf("resolution = %+v, want zero value", got)
+	}
+	if !strings.Contains(err.Error(), "cannot fetch PR #7") {
+		t.Errorf("error = %q, want the cannot-fetch message", err)
+	}
+}
+
+func TestWorktree_ResolveRefPRFetchSucceedsRefUnresolvable(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then exit 0; fi
+if [ "$1" = "rev-parse" ] && [ "$2" = "refs/pull/7/head" ]; then
+  echo "fatal: bad object" >&2
+  exit 1
+fi
+`)
+
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err == nil {
+		t.Fatal("ResolveRef should fail when the fetched ref is unresolvable")
+	}
+	if got != (RefResolution{}) {
+		t.Errorf("resolution = %+v, want zero value", got)
+	}
+}
+
+func TestWorktree_ResolveRefPRPrefixNonInteger(t *testing.T) {
 	repo := initRepo(t)
-	// Seed an origin/main ref locally.
+	runGit(t, repo, "branch", "pr/abc")
+
+	_, err := ResolveRef(context.Background(), repo, "pr/abc")
+	if err == nil || !strings.Contains(err.Error(), "expecting a PR number") {
+		t.Fatalf("error = %v, want the PR-number error", err)
+	}
+}
+
+func TestWorktree_ResolveRefPRFetchCancellationNoFallback(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	pushPRRef(t, repo, "origin", "7", "HEAD")
+	if _, err := ResolveRef(context.Background(), repo, "7"); err != nil {
+		t.Fatalf("seed local ref: %v", err)
+	}
+
+	marker := filepath.Join(t.TempDir(), "fetch-started")
+	t.Setenv("FAKE_GIT_MARKER", marker)
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then
+  : > "$FAKE_GIT_MARKER"
+  exec sleep 30
+fi
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var got RefResolution
+	var err error
+	go func() {
+		got, err = ResolveRef(ctx, repo, "7")
+		close(done)
+	}()
+	waitForFile(t, marker)
+	cancel()
+	<-done
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if got != (RefResolution{}) {
+		t.Errorf("resolution = %+v, want zero value (no fallback)", got)
+	}
+}
+
+func TestWorktree_ResolveRefPRCancellationAfterFetch(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	marker := filepath.Join(t.TempDir(), "rev-parse-started")
+	t.Setenv("FAKE_GIT_MARKER", marker)
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then exit 0; fi
+if [ "$1" = "rev-parse" ] && [ "$2" = "refs/pull/7/head" ]; then
+  : > "$FAKE_GIT_MARKER"
+  exec sleep 30
+fi
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var got RefResolution
+	var err error
+	go func() {
+		got, err = ResolveRef(ctx, repo, "7")
+		close(done)
+	}()
+	waitForFile(t, marker)
+	cancel()
+	<-done
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if got != (RefResolution{}) {
+		t.Errorf("resolution = %+v, want zero value", got)
+	}
+}
+
+func TestWorktree_ResolveRefPRFetchTimeoutFallsBack(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	runGit(t, repo, "update-ref", "refs/pull/7/head", "HEAD")
+	want := revParse(t, repo, "refs/pull/7/head")
+
+	old := fetchTimeout
+	fetchTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { fetchTimeout = old })
+
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then exec sleep 30; fi
+`)
+
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("timeout fallback: %v", err)
+	}
+	if got.Commit != want {
+		t.Errorf("Commit = %q, want local ref %q", got.Commit, want)
+	}
+	if got.Warning == "" {
+		t.Error("timeout fallback should warn")
+	}
+}
+
+func TestWorktree_ResolveRefPRFetchKillsHelperProcess(t *testing.T) {
+	repo, _ := initRepoWithRemote(t)
+	runGit(t, repo, "update-ref", "refs/pull/7/head", "HEAD")
+	want := revParse(t, repo, "refs/pull/7/head")
+
+	old := fetchTimeout
+	fetchTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { fetchTimeout = old })
+
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then
+  sleep 30 &
+  wait
+fi
+`)
+
+	start := time.Now()
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err != nil {
+		t.Fatalf("timeout fallback: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("ResolveRef took %s; a helper kept the output pipe open", elapsed)
+	}
+	if got.Commit != want || got.Warning == "" {
+		t.Errorf("got %+v, want local %s with a warning", got, want)
+	}
+}
+
+func TestWorktree_ResolveRefPRFetchTimeoutWithoutLocal(t *testing.T) {
+	old := fetchTimeout
+	fetchTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { fetchTimeout = old })
+
+	repo, _ := initRepoWithRemote(t)
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then exec sleep 30; fi
+`)
+
+	got, err := ResolveRef(context.Background(), repo, "7")
+	if err == nil {
+		t.Fatal("ResolveRef should fail on timeout without a local ref")
+	}
+	if got != (RefResolution{}) {
+		t.Errorf("resolution = %+v, want zero value", got)
+	}
+}
+
+func TestWorktree_ResolveRefNonPRUnchanged(t *testing.T) {
+	repo := initRepo(t)
 	seedOriginRef(t, repo, "main")
-
-	got, err := ResolveRef(repo, "origin/main")
-	if err != nil {
-		t.Fatalf("ResolveRef(\"origin/main\"): %v", err)
-	}
-	if got != "origin/main" {
-		t.Errorf("ResolveRef(\"origin/main\") = %q, want \"origin/main\"", got)
-	}
-}
-
-func TestWorktree_ResolveRefCommitSHA(t *testing.T) {
-	repo := initRepo(t)
-
+	runGit(t, repo, "tag", "v1")
 	_, sha, err := HeadRef(repo)
 	if err != nil {
 		t.Fatalf("HeadRef: %v", err)
 	}
 
-	got, err := ResolveRef(repo, sha)
+	for _, ref := range []string{"main", "origin/main", "v1", sha, "refs/heads/main"} {
+		got, err := ResolveRef(context.Background(), repo, ref)
+		if err != nil {
+			t.Fatalf("ResolveRef(%q): %v", ref, err)
+		}
+		if got.Ref != ref {
+			t.Errorf("ResolveRef(%q).Ref = %q, want %q", ref, got.Ref, ref)
+		}
+		if got.Commit != "" || got.Warning != "" {
+			t.Errorf("ResolveRef(%q) = %+v, want empty Commit/Warning", ref, got)
+		}
+	}
+}
+
+func TestWorktree_ResolveRefNonPRNoFetch(t *testing.T) {
+	repo := initRepo(t)
+	runGit(t, repo, "remote", "add", "origin", filepath.Join(t.TempDir(), "missing-origin"))
+	seedOriginRef(t, repo, "main")
+	runGit(t, repo, "tag", "v1")
+	_, sha, err := HeadRef(repo)
 	if err != nil {
-		t.Fatalf("ResolveRef(%q): %v", sha, err)
+		t.Fatalf("HeadRef: %v", err)
 	}
-	if got != sha {
-		t.Errorf("ResolveRef(%q) = %q, want %q", sha, got, sha)
+
+	log := filepath.Join(t.TempDir(), "fetch.log")
+	t.Setenv("FAKE_GIT_LOG", log)
+	fakeGit(t, `
+if [ "$1" = "fetch" ]; then
+  echo "$@" >> "$FAKE_GIT_LOG"
+  exit 99
+fi
+`)
+
+	for _, ref := range []string{"main", "origin/main", "v1", sha, "refs/heads/main"} {
+		got, err := ResolveRef(context.Background(), repo, ref)
+		if err != nil {
+			t.Fatalf("ResolveRef(%q): %v", ref, err)
+		}
+		if got.Ref != ref {
+			t.Errorf("ResolveRef(%q).Ref = %q, want %q", ref, got.Ref, ref)
+		}
 	}
-}
 
-func TestWorktree_ResolveRefExplicitRef(t *testing.T) {
-	repo := initRepo(t)
-
-	got, err := ResolveRef(repo, "refs/heads/main")
-	if err != nil {
-		t.Fatalf("ResolveRef(\"refs/heads/main\"): %v", err)
+	data, err := os.ReadFile(log)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read fetch log: %v", err)
 	}
-	if got != "refs/heads/main" {
-		t.Errorf("ResolveRef(\"refs/heads/main\") = %q, want \"refs/heads/main\"", got)
-	}
-}
-
-func TestWorktree_ResolveRefNotFound(t *testing.T) {
-	repo := initRepo(t)
-
-	_, err := ResolveRef(repo, "nonexistent-branch")
-	if err == nil {
-		t.Fatal("ResolveRef(\"nonexistent-branch\") should fail")
-	}
-}
-
-func TestWorktree_ResolveRefBareIntegerFetched(t *testing.T) {
-	// When a PR ref is not present locally, ResolveRef attempts git fetch.
-	// Without a remote, this fails gracefully.
-	repo := initRepo(t)
-
-	_, err := ResolveRef(repo, "99999")
-	if err == nil {
-		t.Fatal("ResolveRef(\"99999\") should fail without a remote")
+	if len(data) > 0 {
+		t.Errorf("non-PR resolution ran fetch: %s", data)
 	}
 }
 
@@ -402,13 +694,70 @@ func initRepoWithOtherBranch(t *testing.T) string {
 	return dir
 }
 
-func seedPRRef(t *testing.T, repo, n string) {
+func initRepoWithRemote(t *testing.T) (repo, origin string) {
 	t.Helper()
-	cmd := exec.Command("git", "update-ref", "refs/pull/"+n+"/head", "HEAD")
-	cmd.Dir = repo
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("seed PR ref: %s", out)
+	repo = initRepo(t)
+	origin = t.TempDir()
+	runGit(t, repo, "init", "--bare", origin)
+	runGit(t, repo, "remote", "add", "origin", origin)
+	runGit(t, repo, "push", "origin", "HEAD:refs/heads/main")
+	return repo, origin
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %s", args, out)
 	}
+	return strings.TrimSpace(string(out))
+}
+
+func commitEmpty(t *testing.T, repo, msg string) string {
+	t.Helper()
+	runGit(t, repo, "commit", "--allow-empty", "-m", msg)
+	return revParse(t, repo, "HEAD")
+}
+
+func pushPRRef(t *testing.T, repo, remote, n, rev string) {
+	t.Helper()
+	runGit(t, repo, "push", remote, rev+":refs/pull/"+n+"/head")
+}
+
+func forcePushPRRef(t *testing.T, repo, remote, n, rev string) {
+	t.Helper()
+	runGit(t, repo, "push", "--force", remote, rev+":refs/pull/"+n+"/head")
+}
+
+// fakeGit puts a wrapper ahead of PATH that runs body before delegating to
+// the real git binary. body can exit or block to simulate fetch failures.
+func fakeGit(t *testing.T, body string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("lookpath git: %v", err)
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" + body + "\nexec " + fmt.Sprintf("%q", real) + " \"$@\"\n"
+	path := filepath.Join(dir, "git")
+	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+		t.Fatalf("write fake git: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
 }
 
 func revParse(t *testing.T, repo, ref string) string {

@@ -67,6 +67,10 @@ type Deps struct {
 	// ResolvedRef is the git ref to branch from (resolved from SourceRef by
 	// worktree.ResolveRef). Empty means branch from repo-root HEAD.
 	ResolvedRef string
+
+	// ResolvedCommit is the commit a PR ref resolved to, for the progress
+	// line. Empty when no --ref was used or the ref was not a PR ref.
+	ResolvedCommit string
 }
 
 // Instance names are embedded in Postgres database names as unquoted
